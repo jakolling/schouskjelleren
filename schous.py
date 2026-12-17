@@ -92,6 +92,8 @@ SCHEMA = {
     "production_events": ("id_prod_event", "batch_id:B event_type:T event_date:Z from_vessel:T to_vessel:T notes:T meta:T created_by:T created_date:Z"),
     "production_consumptions": ("id_consumption", "batch_id:B prod_event_id:B ingredient_id:T ingredient_name:T quantity:F unit:T unit_cost:F total_cost:F lot_number:T meta:T created_date:Z"),
     "production_keg_runs": ("id_keg_run", "batch_id:B prod_event_id:B product_name:T keg_size_l:F keg_count:I beer_volume_l:F packaging_item:T packaging_qty:F warehouse:T estimated_cost:F actual_cost:F composite_id:B composite_name:T units_produced:F output_unit:T notes:T created_date:Z"),
+    "inventory_counts": ("id_count", "count_date:D status:T notes:T created_by:T closed_by:T closed_at:Z created_date:Z"),
+    "inventory_count_items": ("id_count_item", "count_id:B grp:T item_key:T name:T detail:T category:T place:T unit:T system_qty:F counted_qty:F unit_cost:F counted_by:T counted_at:Z created_date:Z"),
     "serving_tanks": ("id_serving", "batch_id:B prod_event_id:B vessel:T filled_l:F remaining_l:F dumped_l:F filled_date:D emptied_date:D levels:T notes:T created_by:T created_date:Z"),
     "composite_products": ("id_composite", "name:T sku:T recipe_id:T recipe_name:T output_unit:T beer_liters_per_unit:F manual_unit_price:F price_currency:T kegging_unit_cost:F unit_price_source:T last_unit_price_update:Z notes:T status:T created_date:Z"),
     "composite_product_items": ("id_composite_item", "composite_id:B component_type:T component_name:T quantity:F unit:T notes:T created_date:Z"),
@@ -514,6 +516,7 @@ def act(fn, ok=None, then=None):
 # =====================================================================
 # 2. REGRAS DO NEGÓCIO
 # =====================================================================
+DONE = {"completed", "done", "finished"}  # a versão antiga também aceitava Done e Finished
 CLOSED = {"completed", "cancelled", "canceled", "done", "finished"}
 FACTOR = {"kg": ("m", 1000), "g": ("m", 1), "lb": ("m", 453.59237), "oz": ("m", 28.349523), "l": ("v", 1000), "ml": ("v", 1),
           "hl": ("v", 100000), "gram": ("m", 1), "grams": ("m", 1), "kilogram": ("m", 1000), "liter": ("v", 1000), "liters": ("v", 1000)}
@@ -755,6 +758,7 @@ def batches():
     df = T("production_batches")
     closed = df["status"].str.lower().isin(CLOSED)
     vol = df["volume_remaining_l"].fillna(df["brewed_volume_l"]).fillna(df["planned_volume_l"]).fillna(0)
+    df = df.assign(status=df["status"].where(~df["status"].str.lower().isin(DONE), "Completed"))
     return df.assign(active=~closed, volume=vol.where(~closed, 0), label=[f"#{i}" + (f" ({c})" if c and c != i else "") + f" {n}" for i, c, n in zip(df["id_batch"], df["batch_code"], df["recipe_name"])],
                      stage_name=df["stage"].replace({"Production Order": "Planned", "": "Planned"}))
 
@@ -911,7 +915,7 @@ def assign_finished(b, day_, vessel, filled, left, notes):
         raise UserError(f"That is {fmt(over)} L more than this batch has left after packaging and other serving tanks.")
     with tx() as t:
         cur = t.get("production_batches", b["id_batch"])
-        if txt(cur.get("status")).lower() != "completed":
+        if txt(cur.get("status")).lower() not in DONE:
             raise UserError("This batch is not finished. Use Add action, Serving, in Batches.")
         claim_vessel(t, vessel, b["id_batch"])
         b = {**b, **{k: cur.get(k) for k in STATE}, "current_vessel": txt(cur.get("current_vessel"))}
@@ -1353,7 +1357,7 @@ def tank_days(rid):
     if own > 0:
         return int(own)
     b, d = T("production_batches"), brew_dates()
-    b = b[(b["recipe_id"] == rid) & (b["status"].str.lower() == "completed") & b["finished_date"].notna()]
+    b = b[(b["recipe_id"] == rid) & b["status"].str.lower().isin(DONE) & b["finished_date"].notna()]
     x = [(f - d[i].normalize()).days for i, f in zip(b["id_batch"], b["finished_date"]) if i in d]
     x = sorted(v for v in x if 0 < v < 400)
     return int(x[len(x) // 2]) if x else DEFAULT_DAYS
@@ -3086,21 +3090,28 @@ def finished_batches():
     q = st.text_input("Search", placeholder="Beer or batch code", key="fin_q")
     if q:
         b = b[b["label"].str.contains(q, case=False, regex=False)]
-    table(b, {"label": ("Batch", "t"), "planned_date": ("Brewed", "date"), "finished_date": ("Finished", "date"), "brewed_volume_l": ("Brewed, L", "n0"), "loss_l": ("Loss, L", "n0"), "og": ("OG, °P", "n1"), "cost": (f"Materials, {CUR}", "n0"), "status": ("Status", "t"), "cancelled_reason": ("Reason", "t")})
-    if len(b):
+    if b.empty:
+        st.caption("No batch matches this search.")
+    else:
         by = {r["id_batch"]: r for r in b.to_dict("records")}
-        i = pick("Open batch", by, "fin_sel", lambda i: by[i]["label"])
+        i = pick("Open batch", by, "fin_sel", lambda i: by[i]["label"] + (f", finished {day(by[i]['finished_date'])}" if day(by[i]["finished_date"]) else ""))
         r = by[i]
         with st.container(horizontal=True, vertical_alignment="center"):
             pdf_button(i)
             u = undo_info(i) if can_write() and r["status"].lower() == "completed" else None
-            if u is not None and txt((u["m"].get("prev") or {}).get("status")).lower() == "completed":
+            if u is not None and txt((u["m"].get("prev") or {}).get("status")).lower() in DONE:
                 if confirm("Undo serving tank", f"This takes the beer out of {u['to_vessel']} in the app and puts the loss back to how it was. The batch stays finished.", f"reopen_{i}", "Undo it", icon=":material/undo:"):
                     act(lambda: undo_last(r), lambda k: f"{r['label']}: serving tank undone.")
             elif u is not None and confirm("Reopen batch", f"This undoes the last action, {u['event_type'].lower()} on {day(u['event_date'])}, and makes the batch active again.", f"reopen_{i}", "Reopen it", icon=":material/undo:"):
                 act(lambda: undo_last(r), lambda k: f"{r['label']} is active again.", lambda _: st.session_state.update(_goto_batch=i))
-            if can_write() and r["status"].lower() == "completed" and st.button("Put in a serving tank", key=f"as_open_{i}", icon=":material/sports_bar:"):
+            if can_write() and r["status"].lower() == "completed" and st.button("Put in a serving tank", key=f"as_open_{i}", icon=":material/sports_bar:", type="primary"):
                 goto("production", {"_goto_as": i})
+        if not can_write():
+            st.info("To put this beer in a serving tank, " + ("turn off read-only mode" if is_admin() else "sign in as admin") + " in the sidebar.", icon=":material/lock:")
+        elif r["status"].lower() != "completed":
+            st.caption("This batch was cancelled, so it can't go to a serving tank.")
+        with st.expander(f"All finished batches ({len(b)})"):
+            table(b, {"label": ("Batch", "t"), "planned_date": ("Brewed", "date"), "finished_date": ("Finished", "date"), "brewed_volume_l": ("Brewed, L", "n0"), "loss_l": ("Loss, L", "n0"), "og": ("OG, °P", "n1"), "cost": (f"Materials, {CUR}", "n0"), "status": ("Status", "t"), "cancelled_reason": ("Reason", "t")})
         batch_header(r)
         here = [v for v, x in serving().items() if x["id_batch"] == i]
         if here:
@@ -5000,6 +5011,442 @@ def an_margins(d0, d1):
 
 
 # =====================================================================
+# 4e. INVENTÁRIO: contagem física, acerto do estoque e relatório
+# =====================================================================
+INV_GROUPS = ["Ingredients", "Packaging", "Packaged beer", "Beer in tanks"]
+
+
+def beer_cost_l(r):
+    """Custo da cerveja por litro: o material gasto no lote; sem registro, o custo de hoje da receita."""
+    v = num(r.get("brewed_volume_l"))
+    beer = batch_cost(r["id_batch"])[0]
+    if beer > 0 and v > 0:
+        return beer / v
+    vol = num(T("recipes").set_index("id_recipe")["batch_volume"].to_dict().get(r.get("recipe_id")))
+    return recipe_cost(r["recipe_id"])[0] / vol if vol else 0.0
+
+
+def live_items():
+    """Tudo o que há para contar, com a quantidade e o custo que o sistema tem agora."""
+    out = []
+    for r in ingredients().to_dict("records"):
+        if r["status"].lower() == "inactive" and abs(r["stock"]) < 1e-9:
+            continue
+        out.append({"grp": "Packaging" if r["category"].lower() == "packaging" else "Ingredients", "key": f"i|{r['id_ingredient']}", "name": r["name"], "detail": r["manufacturer"], "category": r["category"] or "Other", "place": "", "unit": r["unit"], "system": r["stock"], "cost": r["cost"]})
+    for r in on_hand().to_dict("records"):
+        if abs(r["units"]) > 1e-9:
+            out.append({"grp": "Packaged beer", "key": f"p|{r['composite_id']}|{r['warehouse']}", "name": r["name"], "detail": "", "category": r["warehouse"], "place": r["warehouse"], "unit": txt(r["output_unit"]) or "unit", "system": num(r["units"]), "cost": num(r["cost"])})
+    eq = T("equipment").set_index("name")["brewery_id"].to_dict()
+    br = dict(zip(T("breweries")["id_brewery"], T("breweries")["name"]))
+    for v, x in holding().items():
+        place = br.get(sid(eq.get(v)), "No location set")
+        out.append({"grp": "Beer in tanks", "key": f"t|{v}|{x['id_batch']}", "name": v, "detail": f"{x['label']}, {x['stage_name'].lower()}", "category": place, "place": place, "unit": "L", "system": num(x["volume"]), "cost": beer_cost_l(x)})
+    return sorted(out, key=lambda x: (INV_GROUPS.index(x["grp"]), x["category"].lower(), x["name"].lower()))
+
+
+def open_count():
+    c = T("inventory_counts")
+    c = c[c["status"] == "Draft"]
+    return c.iloc[-1].to_dict() if len(c) else None
+
+
+def count_rows(cid=None):
+    """Itens de uma contagem, com o valor. Aberta: o sistema ao vivo mais o que já foi contado. Fechada: o que ficou gravado."""
+    it = T("inventory_count_items")
+    it = it[it["count_id"] == sid(cid)] if cid else it[:0]
+    c = T("inventory_counts").set_index("id_count")
+    if cid and c.loc[sid(cid), "status"] != "Draft":
+        rows = [{"grp": r["grp"], "key": r["item_key"], "name": r["name"], "detail": r["detail"], "category": r["category"], "place": r["place"], "unit": r["unit"], "system": num(r["system_qty"]), "counted": num(r["counted_qty"], None), "cost": num(r["unit_cost"])} for r in it.to_dict("records")]
+        rows.sort(key=lambda x: (INV_GROUPS.index(x["grp"]), x["category"].lower(), x["name"].lower()))
+    else:
+        had = {r["item_key"]: r for r in it.to_dict("records")}
+        rows = []
+        for x in live_items():
+            h_ = had.get(x["key"])
+            # o que se moveu depois de contar conta dos dois lados: a diferença é a do momento da contagem
+            rows.append({**x, "counted": x["system"] + num(h_["counted_qty"]) - num(h_["system_qty"]) if h_ else None})
+    df = pd.DataFrame(rows, columns=["grp", "key", "name", "detail", "category", "place", "unit", "system", "counted", "cost"])
+    df["counted"] = df["counted"].astype(float)
+    df["final"] = df["counted"].fillna(df["system"])
+    df["diff"] = df["counted"] - df["system"]
+    df["sv"], df["value"] = df["system"].clip(lower=0) * df["cost"], df["final"].clip(lower=0) * df["cost"]
+    df["dv"] = df["value"] - df["sv"]
+    return df
+
+
+def gone_items(cid):
+    """Itens contados que já não existem, por exemplo um tanque que trocou de cerveja."""
+    it = T("inventory_count_items")
+    now_ = {x["key"] for x in live_items()}
+    return it[(it["count_id"] == sid(cid)) & ~it["item_key"].isin(now_)]
+
+
+def inv_summary(df):
+    g = df.groupby("grp").agg(n=("key", "count"), c=("counted", "count"), sv=("sv", "sum"), value=("value", "sum"), dv=("dv", "sum")).reindex(INV_GROUPS).fillna(0)
+    return g.reset_index()
+
+
+def save_count(cid, item, qty):
+    """Grava, troca ou apaga (qty None) a contagem de um item."""
+    with tx() as t:
+        if txt(t.get("inventory_counts", cid).get("status")) != "Draft":
+            raise UserError("This count is already closed.")
+        t.touched.add("inventory_count_items")
+        t.c.execute(text("DELETE FROM inventory_count_items WHERE count_id = :c AND item_key = :k"), {"c": int(cid), "k": item["key"]})
+        if qty is None:
+            return
+        if qty < 0:
+            raise UserError("A count can't be negative.")
+        kind, *ref = item["key"].split("|")
+        if kind == "t":
+            x = holding().get(ref[0])
+            if x and x.get("fill") and qty > x["filled"] + 1e-6:
+                raise UserError(f"Only {fmt(x['filled'])} L went into {ref[0]}.")
+        t.insert("inventory_count_items", {"count_id": cid, "grp": item["grp"], "item_key": item["key"], "name": item["name"], "detail": item["detail"], "category": item["category"], "place": item["place"], "unit": item["unit"],
+                                           "system_qty": item["system"], "counted_qty": qty, "unit_cost": item["cost"], "counted_by": t.user, "counted_at": now()})
+
+
+def close_count(cid):
+    """Fecha a contagem: acerta o estoque e os tanques pela diferença e grava o retrato do inventário."""
+    gone = gone_items(cid)
+    if len(gone):
+        raise UserError("These changed after they were counted: " + ", ".join(gone["name"]) + ". Remove their counts first, below.")
+    df = count_rows(cid)
+    if not df["counted"].notna().any():
+        raise UserError("Nothing was counted yet.")
+    idx = ingredients().set_index("id_ingredient", drop=False)
+    with tx() as t:
+        c = t.get("inventory_counts", cid)
+        if txt(c.get("status")) != "Draft":
+            raise UserError("This count is already closed.")
+        d, ref = as_date(c["count_date"], today()), {"ref_table": "inventory_counts", "ref_id": cid}
+        moves, units = [], []
+        for x in df[df["diff"].abs() > 1e-9].to_dict("records"):
+            kind, *k = x["key"].split("|")
+            if kind == "i":
+                moves.append((idx.loc[k[0]].to_dict(), x["diff"]))
+            elif kind == "p":
+                units.append({"composite_id": k[0], "composite_name": x["name"], "warehouse": "|".join(k[1:]), "quantity_units": x["diff"], "movement_date": d, "reason": "Stock Count", "currency": CUR, "notes": f"Inventory count #{cid}"})
+            else:
+                count_tank(t, "|".join(k[:-1]), k[-1], x["diff"], d, cid)
+        move_stock(t, moves, reason="Stock Count", movement_date=d, notes=f"Inventory count #{cid}", **ref)
+        t.insert_many("composite_inventory", units)
+        t.delete_where("inventory_count_items", "count_id", cid)
+        t.insert_many("inventory_count_items", [{"count_id": cid, "grp": x["grp"], "item_key": x["key"], "name": x["name"], "detail": x["detail"], "category": x["category"], "place": x["place"], "unit": x["unit"], "system_qty": x["system"], "counted_qty": None if x["counted"] != x["counted"] else x["counted"], "unit_cost": x["cost"]} for x in df.to_dict("records")])
+        t.update("inventory_counts", cid, {"status": "Closed", "closed_by": t.user, "closed_at": now()})
+    return int((df["diff"].abs() > 1e-9).sum())
+
+
+def count_tank(t, vessel, bid, delta, day_, cid):
+    """Acerta os litros de um tanque. O que falta entra como perda do lote."""
+    x = holding().get(vessel)
+    if not x or x["id_batch"] != bid:
+        raise UserError(f"{vessel} changed after it was counted. Reload the page.")
+    if "fill" in x:  # tanque de serviço
+        i, r = serving_row(t, x, vessel)
+        left = max(num(r["remaining_l"]) + delta, 0)
+        lv = [p for p in meta(r.get("levels")).get("levels", []) if p[0] != f"{day_:%Y-%m-%d}"] + [[f"{day_:%Y-%m-%d}", left]]
+        t.update("serving_tanks", i, {"remaining_l": left, "levels": json.dumps({"levels": sorted(lv)})})
+        return
+    b = fresh_batch(t, x)
+    loss = num(b["loss_l"]) - delta
+    log_event(t, b, "Stock count", day_, {"delta_l": delta, "loss_l": -delta}, notes=f"Inventory count #{cid}")
+    t.update("production_batches", b["id_batch"], {"volume_remaining_l": max(b["volume"] + delta, 0), "loss_l": max(loss, 0)})
+
+
+# ---------- Relatórios ----------
+def inv_head(c):
+    if c is None:
+        return "System numbers, not counted", now()
+    return ("Draft, count not closed" if c["status"] == "Draft" else f"Closed by {c['closed_by'] or 'unknown'} on {day(c['closed_at'])}"), as_date(c["count_date"], today())
+
+
+def inv_pdf(df, c):
+    s, (state, when) = inv_summary(df), inv_head(c)
+
+    def q(v):
+        return "-" if v is None or v != v else fmt(v, 0 if abs(v) >= 100 else None)
+
+    def build(p, table, Spacer, Image, W, mm):
+        out = [p("Inventory report", "t"), p(f"{day(when)}. {state}. All values in {CUR}, at cost, before VAT and alcohol duty.", "g"), Spacer(1, 4 * mm)]
+        out.append(table(["", "Items", "Counted", "System", "Inventory", "Difference"], [[r["grp"], fmt(r["n"]), fmt(r["c"]), fmt(r["sv"], 0), fmt(r["value"], 0), fmt(r["dv"], 0)] for r in s.to_dict("records")], [3.4, 1.2, 1.4, 2, 2, 2], nums=(1, 2, 3, 4, 5),
+                         total=["Total", fmt(s["n"].sum()), fmt(s["c"].sum()), fmt(s["sv"].sum(), 0), fmt(s["value"].sum(), 0), fmt(s["dv"].sum(), 0)]))
+        if c is not None and len(df) > df["counted"].count():
+            out.append(p("Items that were not counted keep the system quantity and are marked with a dash.", "g"))
+        tk = df[df["grp"] == "Beer in tanks"]
+        out.append(p("Beer in tanks", "h"))
+        if len(tk):
+            for pl, g in tk.groupby("place", sort=False):
+                out.append(p(pl, "b"))
+                out.append(table(["Tank", "Batch", "System, L", "Counted, L", f"{CUR} per L", "Value"], [[r["name"], r["detail"], q(r["system"]), q(r["counted"]), fmt(r["cost"], 2), fmt(r["value"], 0)] for r in g.to_dict("records")], [1.8, 4.4, 1.5, 1.6, 1.5, 1.5], nums=(2, 3, 4, 5),
+                                 total=["Total", "", q(g["system"].sum()), q(g["final"].sum()) if g["counted"].notna().any() else "-", "", fmt(g["value"].sum(), 0)]))
+            out.append(p(f"Total in tanks: {fmt(tk['final'].sum(), 0)} L, {fmt(tk['value'].sum(), 0)} {CUR}", "b"))
+        else:
+            out.append(p("No beer in the tanks.", "g"))
+        bad = df[df["diff"].abs() > 1e-9].sort_values("dv", key=abs, ascending=False)
+        if len(bad):
+            out += [p("Differences", "h"), table(["Item", "Unit", "System", "Counted", "Difference", "Value"], [[r["name"], r["unit"], q(r["system"]), q(r["counted"]), ("+" if r["diff"] > 0 else "") + q(r["diff"]), fmt(r["dv"], 0)] for r in bad.to_dict("records")], [4.2, 1, 1.5, 1.5, 1.6, 1.5], nums=(2, 3, 4, 5), total=["Total", "", "", "", "", fmt(bad["dv"].sum(), 0)])]
+        for grp in INV_GROUPS[:3]:
+            g = df[df["grp"] == grp]
+            if g.empty:
+                continue
+            out.append(p(grp, "h"))
+            for cat, x in g.groupby("category", sort=False):
+                if g["category"].nunique() > 1:
+                    out.append(p(cat, "b"))
+                out.append(table(["Item", "Unit", "System", "Counted", "Unit cost", "Value"], [[r["name"] + (f", {r['detail']}" if r["detail"] else ""), r["unit"], q(r["system"]), q(r["counted"]), fmt(r["cost"], 2 if r["cost"] >= 1 or not r["cost"] else 4), fmt(r["value"], 0)] for r in x.to_dict("records")], [4.2, 1, 1.5, 1.5, 1.6, 1.5], nums=(2, 3, 4, 5), total=["Total", "", "", "", "", fmt(x["value"].sum(), 0)]))
+        return out
+    return _pdf("Inventory report", f"Generated {now():%Y-%m-%d %H:%M}", build, confidential=True)
+
+
+def inv_sheet(df, c):
+    """Folha em branco para andar pelo depósito com uma caneta. Não mostra o número do sistema."""
+    def build(p, table, Spacer, Image, W, mm):
+        out = [p("Count sheet", "t"), p(f"{day(c['count_date'])}. Write what you see. Compare with the system afterwards.", "g")]
+        for grp in INV_GROUPS:
+            g = df[df["grp"] == grp]
+            for cat, x in g.groupby("category", sort=False):
+                out += [p(f"{grp}: {cat}" if g["category"].nunique() > 1 or grp != cat else grp, "h"), table(["Item", "Unit", "Counted", "Notes"], [[r["name"] + (f", {r['detail']}" if r["detail"] else ""), r["unit"], "", ""] for r in x.to_dict("records")], [5, 1, 2, 3])]
+        return out
+    return _pdf("Count sheet", f"Generated {now():%Y-%m-%d %H:%M}", build)
+
+
+def inv_xlsx(df, c):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb, (state, when) = Workbook(), inv_head(c)
+
+    def sheet(ws, head, rows, widths, formats, names, top=1):
+        for j, (h_, w) in enumerate(zip(head, widths), 1):
+            x = ws.cell(top, j, h_)
+            x.font, x.fill, x.alignment = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="17494D"), Alignment(wrap_text=True, vertical="center")
+            ws.column_dimensions[get_column_letter(j)].width = w
+        for i, r in enumerate(rows, top + 1):
+            for j, v in enumerate(r, 1):
+                v = None if isinstance(v, float) and v != v else v
+                x = ws.cell(i, j, v)
+                if isinstance(v, str) and j <= names:
+                    x.data_type = "s"  # nome que começa com "=" não vira fórmula
+                if formats[j - 1]:
+                    x.number_format = formats[j - 1]
+        ws.freeze_panes = ws.cell(top + 1, 1)
+    n0, n2, it, m = "#,##0", "#,##0.00", wb.create_sheet("Items"), len(df) + 1
+    rows = []
+    for i, r in enumerate(df.to_dict("records"), 2):
+        rows.append([r["grp"], r["category"], r["name"], r["detail"], r["unit"], r["system"], r["counted"], f'=IF(G{i}="",F{i},G{i})', f'=IF(G{i}="",0,G{i}-F{i})', r["cost"], f"=MAX(F{i},0)*J{i}", f"=MAX(H{i},0)*J{i}", f"=L{i}-K{i}"])
+    sheet(it, ["Group", "Category or place", "Item", "Details", "Unit", "System", "Counted", "Inventory", "Difference", f"Unit cost, {CUR}", f"System value, {CUR}", f"Inventory value, {CUR}", f"Difference, {CUR}"], rows, [16, 24, 32, 34, 8, 12, 12, 12, 12, 13, 15, 16, 14], [None] * 5 + ["#,##0.##"] * 4 + ["#,##0.00##", n0, n0, n0], 5)
+    it.auto_filter.ref = f"A1:M{m}"
+    ws = wb.active
+    ws.title = "Summary"
+    ws["A1"], ws["A2"] = f"Inventory, {day(when)}", f"{state}. Values in {CUR}, at cost."
+    ws["A1"].font = Font(bold=True, size=14)
+    rows = [[g, f"=COUNTIF(Items!A$2:A${m},A{i})", f'=COUNTIFS(Items!A$2:A${m},A{i},Items!G$2:G${m},"<>")', *[f"=SUMIF(Items!$A$2:$A${m},$A{i},Items!{col}$2:{col}${m})" for col in "KLM"]] for i, g in enumerate(INV_GROUPS, 5)]
+    sheet(ws, ["", "Items", "Counted", f"System, {CUR}", f"Inventory, {CUR}", f"Difference, {CUR}"], rows, [24, 10, 10, 16, 16, 16], [None, n0, n0, n0, n0, n0], 1, 4)
+    ws["A9"] = "Total"
+    for col in "BCDEF":
+        ws[f"{col}9"], ws[f"{col}9"].number_format = f"=SUM({col}5:{col}8)", n0
+    for col in "ABCDEF":
+        ws[f"{col}9"].font = Font(bold=True)
+    tk = df[df["grp"] == "Beer in tanks"].to_dict("records")
+    tw = wb.create_sheet("Beer in tanks")
+    sheet(tw, ["Place", "Tank", "Batch", "System, L", "Counted, L", "Inventory, L", f"{CUR} per L", f"Value, {CUR}"], [[r["place"], r["name"], r["detail"], r["system"], r["counted"], f'=IF(E{i}="",D{i},E{i})', r["cost"], f"=F{i}*G{i}"] for i, r in enumerate(tk, 2)], [30, 14, 40, 12, 12, 12, 12, 14], [None, None, None, n0, n0, n0, n2, n0], 3)
+    if tk:
+        k = len(tk) + 2
+        tw[f"A{k}"], tw[f"F{k}"], tw[f"H{k}"] = "Total", f"=SUM(F2:F{k - 1})", f"=SUM(H2:H{k - 1})"
+        for col in "AFH":
+            tw[f"{col}{k}"].font, tw[f"{col}{k}"].number_format = Font(bold=True), n0
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------- Tela ----------
+def page_inventory():
+    need("inventory_counts", "inventory_count_items", "ingredients", "composite_inventory", "composite_products", "production_batches", "production_events", "production_consumptions", "recipes", "recipe_items", "serving_tanks", "equipment", "breweries")
+    title("Inventory", "Count what is there, compare it with the system, and close it with a report.")
+    sec = sections("inv_sec", ["Count", "Reports"])
+    {"Count": inv_count, "Reports": inv_reports}[sec]()
+
+
+def inv_metrics(df):
+    s = inv_summary(df).set_index("grp")["value"]
+    c = st.columns(5)
+    for x, g in zip(c, INV_GROUPS):
+        x.metric(g, money(s[g]), help="Liters in the tanks at the material cost of each batch" if g == "Beer in tanks" else None)
+    c[4].metric("Total", money(s.sum()))
+
+
+def inv_files(df, c, key):
+    """Botões do relatório em PDF e Excel."""
+    when = day(inv_head(c)[1])
+    k = f"inv_f_{key}"
+    with st.container(horizontal=True):
+        if st.button("Prepare report", key=f"{k}_go", icon=":material/description:"):
+            with st.spinner("Building the report"):
+                st.session_state[k] = (inv_pdf(df, c), inv_xlsx(df, c))
+        if k in st.session_state:
+            st.download_button("Download PDF", st.session_state[k][0], f"inventory_{when}.pdf", "application/pdf", key=f"{k}_p", type="primary")
+            st.download_button("Download Excel", st.session_state[k][1], f"inventory_{when}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{k}_x")
+
+
+def inv_tables(df):
+    bad = df[df["diff"].abs() > 1e-9].sort_values("dv", key=abs, ascending=False)
+    h("Differences")
+    if not df["counted"].notna().any():
+        st.caption("Nothing counted yet.")
+        return
+    table(bad, {"name": ("Item", "t"), "grp": ("Group", "t"), "unit": ("Unit", "t"), "system": ("System", "n1"), "counted": ("Counted", "n1"), "diff": ("Difference", "n1"), "dv": (f"Value, {CUR}", "n0")}, empty="What was counted matches the system.")
+
+
+def stamp(df):
+    """Muda quando qualquer número muda, para não baixar um relatório velho."""
+    return f"{len(df)}_{abs(hash((tuple(df['key']), tuple(df['system'].round(4)), tuple(df['counted'].fillna(-1).round(4)), tuple(df['cost'].round(4)))))}"
+
+
+def inv_count():
+    c = open_count()
+    if c is None:
+        df = count_rows()
+        h("In the system now")
+        inv_metrics(df)
+        inv_files(df, None, stamp(df))
+        h("Start a physical count")
+        if locked("count the inventory"):
+            return
+        st.write("The stock only changes when you close the count. You can stop and continue later, also on the phone.")
+        x = st.columns([1, 3], vertical_alignment="bottom")
+        d = x[0].date_input("Date of the count", today(), max_value=today(), key="inv_d")
+        n = x[1].text_input("Notes", key="inv_n")
+        if st.button("Start count", type="primary", key="inv_start"):
+            def start():
+                with tx() as t:
+                    if t.rows("SELECT 1 FROM inventory_counts WHERE status = 'Draft'"):
+                        raise UserError("There is already an open count. Reload the page.")
+                    return t.insert("inventory_counts", {"count_date": d, "status": "Draft", "notes": n, "created_by": t.user})
+            act(start, "Count started.")
+        return
+    count_form(c)
+
+
+def count_changed(cid, key, base):
+    """Grava cada célula assim que ela muda."""
+    try:
+        rows, done = {int(i): x for i, x in st.session_state[key]["edited_rows"].items()}, st.session_state[f"{key}_done"]
+        for i in {*rows, *done}:
+            was = num(base[i]["counted"], None)
+            new = num(rows.get(i, {}).get("counted", was), None)  # sem edição, a célula voltou ao valor inicial
+            if done.get(i, was) != new:
+                save_count(cid, base[i], new)
+                done[i] = new
+        st.session_state.pop("inv_err", None)
+    except UserError as e:
+        st.session_state["inv_err"] = str(e)
+    except Exception as e:
+        log.exception("count failed")
+        st.session_state["inv_err"] = f"The last number was not saved: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}"
+
+
+@st.fragment
+def count_form(c):
+    cid = c["id_count"]
+    df = count_rows(cid)
+    done = int(df["counted"].notna().sum())
+    st.write(f"**Count of {day(c['count_date'])}**, started by {c['created_by'] or 'unknown'}." + (f" {c['notes']}" if c["notes"] else ""))
+    st.progress(done / len(df) if len(df) else 0.0, f"{done} of {len(df)} items counted")
+    if can_write():
+        s = inv_summary(df).set_index("grp")
+        x = st.columns([3, 1.4], vertical_alignment="bottom")
+        with x[0]:
+            g = st.segmented_control("What are you counting?", INV_GROUPS, default=INV_GROUPS[0], required=True, key="inv_g", format_func=lambda v: f"{v} ({int(s.loc[v, 'c'])}/{int(s.loc[v, 'n'])})")
+        q = x[1].text_input("Search", key="inv_q", placeholder="Item or category")
+        with st.container(horizontal=True):
+            left = st.toggle("Only what is left to count", key="inv_left")
+            blind = st.toggle("Hide the system numbers", key="inv_blind", help="So the number in the system doesn't influence the count")
+        key = f"inv_ed_{cid}_{g}_{norm(q)}_{left}_{blind}"
+        if key not in st.session_state:  # a tabela fica parada enquanto se digita; só muda ao trocar o filtro
+            v = df[df["grp"] == g]
+            if q:
+                v = v[(v["name"] + " " + v["detail"] + " " + v["category"]).str.contains(q.strip(), case=False, regex=False)]
+            if left:
+                v = v[v["counted"].isna()]
+            st.session_state[f"{key}_base"], st.session_state[f"{key}_done"] = v.reset_index(drop=True), {}
+        v = st.session_state[f"{key}_base"]
+        if v.empty:
+            st.caption("Nothing to count here.")
+        else:
+            N, X = st.column_config.NumberColumn, st.column_config.TextColumn
+            show = ["name", "detail", "category", *([] if blind else ["system"]), "counted", "unit"]
+            st.data_editor(v[show], key=key, hide_index=True, placeholder="", width="stretch", height=min(38 + 35 * len(v), 560), disabled=[k for k in show if k != "counted"], on_change=count_changed, args=(cid, key, v.to_dict("records")),
+                           column_config={"name": X("Tank" if g == "Beer in tanks" else "Item"), "detail": X("Batch" if g == "Beer in tanks" else "Maker"), "category": X("Place" if g in INV_GROUPS[2:] else "Category"), "system": N("System", format="%.2f"), "counted": N("Counted", min_value=0.0, format="%.2f", help="Type the number. Delete it to mark as not counted"), "unit": X("Unit")})
+            st.caption("Each number is saved as you type it. If there is none left, type 0: an empty cell means not counted.")
+        if st.session_state.get("inv_err"):
+            st.error(st.session_state["inv_err"], icon=":material/error:")
+    else:
+        locked("count")
+    gone = gone_items(cid)
+    if len(gone):
+        st.warning("These changed after they were counted, so the count no longer applies: " + ", ".join(f"{r['name']} ({r['detail']})" if r["detail"] else r["name"] for r in gone.to_dict("records")) + ".")
+        if can_write() and st.button("Remove these counts", key="inv_gone"):
+            def rm():
+                with tx() as t:
+                    for i in gone["id_count_item"]:
+                        t.delete("inventory_count_items", i)
+            act(rm, "Counts removed.")
+    if can_write() and st.session_state.get("inv_blind"):
+        st.caption("Differences are hidden while the system numbers are hidden.")
+    else:
+        inv_tables(df)
+    h("Inventory with this count")
+    inv_metrics(df)
+    d = df["dv"].sum()
+    if abs(d) > 0.5:
+        st.write(f"That is **{money(abs(d))} {'more' if d > 0 else 'less'}** than the system has.")
+    inv_files(df, c, f"{cid}_{stamp(df)}")
+    if not can_write():
+        return
+    with st.container(horizontal=True):
+        miss, chg = len(df) - done, int((df["diff"].abs() > 1e-9).sum())
+        if confirm("Close the count", f"This corrects {plural(chg, 'item')} in the system to what you counted, and saves the report. " + (f"{plural(miss, 'item')} not counted will keep the system number. " if miss else "") + "It can't be reopened.", "inv_close", "Correct the stock and close", icon=":material/check:", type="primary", disabled=not done or len(gone) > 0):
+            act(lambda: close_count(cid), lambda n: f"Count closed. {plural(n, 'item')} corrected.", lambda _: st.session_state.update(_goto_inv=cid))
+        k = f"inv_sh_{cid}"
+        if st.button("Prepare count sheet", key=f"{k}_go", icon=":material/print:", help="A printed list with an empty column, to fill in by hand"):
+            st.session_state[k] = inv_sheet(df, c)
+        if k in st.session_state:
+            st.download_button("Download count sheet", st.session_state[k], f"count_sheet_{day(c['count_date'])}.pdf", "application/pdf", key=f"{k}_d")
+        if confirm("Discard the count", "This deletes the numbers of this count. The stock doesn't change.", "inv_discard", "Discard it", icon=":material/delete:"):
+            def drop():
+                with tx() as t:
+                    if txt(t.get("inventory_counts", cid).get("status")) != "Draft":
+                        raise UserError("This count is already closed.")
+                    t.delete_where("inventory_count_items", "count_id", cid)
+                    t.delete("inventory_counts", cid)
+            act(drop, "Count discarded.")
+
+
+def inv_reports():
+    c = T("inventory_counts")
+    c = c[c["status"] == "Closed"].iloc[::-1].sort_values("count_date", ascending=False, kind="stable")
+    if c.empty:
+        st.info("Closed counts appear here, with their reports.")
+        return
+    by = {r["id_count"]: r for r in c.to_dict("records")}
+    i = pick("Count", by, "inv_sel", lambda x: f"{day(by[x]['count_date'])}, #{x}" + (f", {by[x]['notes']}" if by[x]["notes"] else ""))
+    df = count_rows(i)
+    st.caption(f"{inv_head(by[i])[0]}. {int(df['counted'].notna().sum())} of {len(df)} items counted.")
+    inv_files(df, by[i], i)
+    inv_metrics(df)
+    inv_tables(df)
+    h("Beer in tanks")
+    tk = df[df["grp"] == "Beer in tanks"]
+    table(tk, {"place": ("Place", "t"), "name": ("Tank", "t"), "detail": ("Batch", "t"), "system": ("System, L", "n0"), "counted": ("Counted, L", "n0"), "cost": (f"{CUR} per L", "n2"), "value": (f"Value, {CUR}", "n0")}, empty="No beer in the tanks.")
+    if len(tk):
+        st.write(f"**{fmt(tk['final'].sum(), 0)} L** in tanks, worth **{money(tk['value'].sum())}**.")
+    with st.expander("All items"):
+        table(df, {"grp": ("Group", "t"), "category": ("Category", "t"), "name": ("Item", "t"), "unit": ("Unit", "t"), "system": ("System", "n1"), "counted": ("Counted", "n1"), "cost": ("Unit cost", "n2"), "value": (f"Value, {CUR}", "n0")})
+
+
+# =====================================================================
 # Início
 # =====================================================================
 def guard(fn):
@@ -5024,6 +5471,7 @@ def guard(fn):
 PAGES = {
     "dashboard": st.Page(guard(page_dashboard), title="Cellar", icon=":material/propane_tank:", url_path="cellar", default=True),
     "planning": st.Page(guard(page_planning), title="Planning", icon=":material/view_timeline:", url_path="planning"),
+    "inventory": st.Page(guard(page_inventory), title="Inventory", icon=":material/inventory:", url_path="inventory"),
     "trace": st.Page(guard(page_trace), title="Traceability", icon=":material/account_tree:", url_path="traceability"),
     "production": st.Page(guard(page_production), title="Production", icon=":material/manufacturing:", url_path="production"),
     "recipes": st.Page(guard(page_recipes), title="Recipes", icon=":material/menu_book:", url_path="recipes"),
@@ -5084,6 +5532,8 @@ def main():
         s.update(prod_sec="Serving", as_b=s.pop("_goto_as"))
     if "_goto_sv" in s:
         s.update(prod_sec="Serving", sv_sel=s.pop("_goto_sv"))
+    if "_goto_inv" in s:
+        s.update(inv_sec="Reports", inv_sel=s.pop("_goto_inv"))
     if "_goto_new" in s:
         s.update(prod_sec="New batch", nb_recipe=s.pop("_goto_new"))
     for a, b in (("_goto_rec", "rec_sec"), ("_rec_sel", "rec_sel"), ("_goto_ord", "ord_sec"), ("_po_sup", "po_sup")):
@@ -5104,7 +5554,7 @@ def main():
             else:
                 st.error("No user is configured. Set ADMIN_USER and ADMIN_PASSWORD_HASH on the server.")
         return
-    nav = st.navigation({"Brewing": [PAGES[k] for k in ("dashboard", "planning", "production", "recipes", "calendar")], "Stock": [PAGES[k] for k in ("ingredients", "purchases", "products", "trace")],
+    nav = st.navigation({"Brewing": [PAGES[k] for k in ("dashboard", "planning", "production", "recipes", "calendar")], "Stock": [PAGES[k] for k in ("ingredients", "purchases", "products", "inventory", "trace")],
                          "Business": [PAGES[k] for k in ("orders", "analytics")], "Setup": [PAGES[k] for k in ("equipment", "backup")]}, expanded=True)
     with st.sidebar:
         if logo:
