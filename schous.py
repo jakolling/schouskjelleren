@@ -2178,23 +2178,29 @@ def agenda_items(d0, d1):
 
 
 def page_dashboard():
-    need("production_batches", "production_events", "equipment", "recipes", "recipe_items", "ingredients", "suppliers", "purchase_orders", "purchase_order_items", "sales_orders", "calendar_events", "tasks", "composite_inventory", "composite_products", "composite_product_items", "production_keg_runs")
-    title("Cellar", f"{today():%A %d %B}. What is in the tanks, what is due and what is running low.")
-    b, ing, o = batches(), ingredients(), T("sales_orders")
-    act_ = b[b["active"] & (b["current_vessel"] != "")]
-    low = ing[ing["low"] & (ing["status"].str.lower() != "inactive")]
-    open_ = o[o["status"].isin(["Draft", "Confirmed"])]
-    c = st.columns(4)
-    c[0].metric("Beer in tanks", f"{fmt(act_['volume'].sum())} L", help="Sum of the remaining volume of all active batches")
-    c[1].metric("Active batches", len(act_))
-    c[2].metric("Packaged stock", plural(on_hand()["units"].clip(lower=0).sum(), "unit"))
-    c[3].metric("Orders to deliver", len(open_))
+    need("production_batches", "production_events", "equipment", "recipes")
+    title("Cellar")
     tank_board()
-    if len(act_):
+    b = batches()
+    live = b[b["active"] & (b["current_vessel"] != "")]
+    if len(live):
         with st.container(horizontal=True):
-            for r in act_.to_dict("records"):
+            for r in live.to_dict("records"):
                 if st.button(f"Open {r['current_vessel']}", key=f"dash_{r['id_batch']}", help=r["label"]):
                     go_batch(r["id_batch"])
+    for r in misplaced():  # só aparece se uma cerveja brassada ficou sem tanque
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.warning(f"{r['label']} was brewed, but " + ("is not in any tank." if not r["current_vessel"] else "the brew was saved only halfway."), icon=":material/warning:", width="stretch")
+            if st.button("Fix it", key=f"fix_{r['id_batch']}"):
+                go_batch(r["id_batch"])
+
+
+def today_sec():
+    """Avisos, agenda da semana, estoque baixo e validades."""
+    need("sales_orders", "tasks")
+    ing, o = ingredients(), T("sales_orders")
+    low = ing[ing["low"] & (ing["status"].str.lower() != "inactive")]
+    open_ = o[o["status"].isin(["Draft", "Confirmed"])]
     left, right = st.columns([3, 2], gap="large")
     with left:
         attention_list()
@@ -4288,10 +4294,10 @@ def page_planning():
     title("Planning", "Which beer goes in which tank, when, and what has to be bought for it.")
     c = st.columns([3, 1], vertical_alignment="center")
     with c[0]:
-        sec = sections("pl_sec", ["Tank plan", "Materials"])
+        sec = sections("pl_sec", ["Tank plan", "Materials", "Today"])
     if can_write() and c[1].button("Plan a brew", icon=":material/add:", type="primary", width="stretch"):
         goto("production", {"prod_sec": "New batch"})
-    {"Tank plan": tank_plan, "Materials": materials_sec}[sec]()
+    {"Tank plan": tank_plan, "Materials": materials_sec, "Today": today_sec}[sec]()
 
 
 def gantt(plan, days):
