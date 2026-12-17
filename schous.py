@@ -5013,7 +5013,7 @@ def an_margins(d0, d1):
 # =====================================================================
 # 4e. INVENTÁRIO: contagem física, acerto do estoque e relatório
 # =====================================================================
-INV_GROUPS = ["Ingredients", "Packaging", "Packaged beer", "Beer in tanks"]
+INV_GROUPS = ["Ingredients", "Packaging", "Beer in tanks"]  # barris prontos ficam de fora
 
 
 def beer_cost_l(r):
@@ -5033,9 +5033,6 @@ def live_items():
         if r["status"].lower() == "inactive" and abs(r["stock"]) < 1e-9:
             continue
         out.append({"grp": "Packaging" if r["category"].lower() == "packaging" else "Ingredients", "key": f"i|{r['id_ingredient']}", "name": r["name"], "detail": r["manufacturer"], "category": r["category"] or "Other", "place": "", "unit": r["unit"], "system": r["stock"], "cost": r["cost"]})
-    for r in on_hand().to_dict("records"):
-        if abs(r["units"]) > 1e-9:
-            out.append({"grp": "Packaged beer", "key": f"p|{r['composite_id']}|{r['warehouse']}", "name": r["name"], "detail": "", "category": r["warehouse"], "place": r["warehouse"], "unit": txt(r["output_unit"]) or "unit", "system": num(r["units"]), "cost": num(r["cost"])})
     eq = T("equipment").set_index("name")["brewery_id"].to_dict()
     br = dict(zip(T("breweries")["id_brewery"], T("breweries")["name"]))
     for v, x in holding().items():
@@ -5053,7 +5050,7 @@ def open_count():
 def count_rows(cid=None):
     """Itens de uma contagem, com o valor. Aberta: o sistema ao vivo mais o que já foi contado. Fechada: o que ficou gravado."""
     it = T("inventory_count_items")
-    it = it[it["count_id"] == sid(cid)] if cid else it[:0]
+    it = it[(it["count_id"] == sid(cid)) & it["grp"].isin(INV_GROUPS)] if cid else it[:0]
     c = T("inventory_counts").set_index("id_count")
     if cid and c.loc[sid(cid), "status"] != "Draft":
         rows = [{"grp": r["grp"], "key": r["item_key"], "name": r["name"], "detail": r["detail"], "category": r["category"], "place": r["place"], "unit": r["unit"], "system": num(r["system_qty"]), "counted": num(r["counted_qty"], None), "cost": num(r["unit_cost"])} for r in it.to_dict("records")]
@@ -5078,7 +5075,7 @@ def gone_items(cid):
     """Itens contados que já não existem, por exemplo um tanque que trocou de cerveja."""
     it = T("inventory_count_items")
     now_ = {x["key"] for x in live_items()}
-    return it[(it["count_id"] == sid(cid)) & ~it["item_key"].isin(now_)]
+    return it[(it["count_id"] == sid(cid)) & it["grp"].isin(INV_GROUPS) & ~it["item_key"].isin(now_)]
 
 
 def inv_summary(df):
@@ -5120,17 +5117,14 @@ def close_count(cid):
         if txt(c.get("status")) != "Draft":
             raise UserError("This count is already closed.")
         d, ref = as_date(c["count_date"], today()), {"ref_table": "inventory_counts", "ref_id": cid}
-        moves, units = [], []
+        moves = []
         for x in df[df["diff"].abs() > 1e-9].to_dict("records"):
             kind, *k = x["key"].split("|")
             if kind == "i":
                 moves.append((idx.loc[k[0]].to_dict(), x["diff"]))
-            elif kind == "p":
-                units.append({"composite_id": k[0], "composite_name": x["name"], "warehouse": "|".join(k[1:]), "quantity_units": x["diff"], "movement_date": d, "reason": "Stock Count", "currency": CUR, "notes": f"Inventory count #{cid}"})
             else:
                 count_tank(t, "|".join(k[:-1]), k[-1], x["diff"], d, cid)
         move_stock(t, moves, reason="Stock Count", movement_date=d, notes=f"Inventory count #{cid}", **ref)
-        t.insert_many("composite_inventory", units)
         t.delete_where("inventory_count_items", "count_id", cid)
         t.insert_many("inventory_count_items", [{"count_id": cid, "grp": x["grp"], "item_key": x["key"], "name": x["name"], "detail": x["detail"], "category": x["category"], "place": x["place"], "unit": x["unit"], "system_qty": x["system"], "counted_qty": None if x["counted"] != x["counted"] else x["counted"], "unit_cost": x["cost"]} for x in df.to_dict("records")])
         t.update("inventory_counts", cid, {"status": "Closed", "closed_by": t.user, "closed_at": now()})
@@ -5186,7 +5180,7 @@ def inv_pdf(df, c):
         bad = df[df["diff"].abs() > 1e-9].sort_values("dv", key=abs, ascending=False)
         if len(bad):
             out += [p("Differences", "h"), table(["Item", "Unit", "System", "Counted", "Difference", "Value"], [[r["name"], r["unit"], q(r["system"]), q(r["counted"]), ("+" if r["diff"] > 0 else "") + q(r["diff"]), fmt(r["dv"], 0)] for r in bad.to_dict("records")], [4.2, 1, 1.5, 1.5, 1.6, 1.5], nums=(2, 3, 4, 5), total=["Total", "", "", "", "", fmt(bad["dv"].sum(), 0)])]
-        for grp in INV_GROUPS[:3]:
+        for grp in INV_GROUPS[:-1]:
             g = df[df["grp"] == grp]
             if g.empty:
                 continue
@@ -5243,11 +5237,12 @@ def inv_xlsx(df, c):
     ws["A1"].font = Font(bold=True, size=14)
     rows = [[g, f"=COUNTIF(Items!A$2:A${m},A{i})", f'=COUNTIFS(Items!A$2:A${m},A{i},Items!G$2:G${m},"<>")', *[f"=SUMIF(Items!$A$2:$A${m},$A{i},Items!{col}$2:{col}${m})" for col in "KLM"]] for i, g in enumerate(INV_GROUPS, 5)]
     sheet(ws, ["", "Items", "Counted", f"System, {CUR}", f"Inventory, {CUR}", f"Difference, {CUR}"], rows, [24, 10, 10, 16, 16, 16], [None, n0, n0, n0, n0, n0], 1, 4)
-    ws["A9"] = "Total"
+    end = 5 + len(INV_GROUPS)
+    ws[f"A{end}"] = "Total"
     for col in "BCDEF":
-        ws[f"{col}9"], ws[f"{col}9"].number_format = f"=SUM({col}5:{col}8)", n0
+        ws[f"{col}{end}"], ws[f"{col}{end}"].number_format = f"=SUM({col}5:{col}{end - 1})", n0
     for col in "ABCDEF":
-        ws[f"{col}9"].font = Font(bold=True)
+        ws[f"{col}{end}"].font = Font(bold=True)
     tk = df[df["grp"] == "Beer in tanks"].to_dict("records")
     tw = wb.create_sheet("Beer in tanks")
     sheet(tw, ["Place", "Tank", "Batch", "System, L", "Counted, L", "Inventory, L", f"{CUR} per L", f"Value, {CUR}"], [[r["place"], r["name"], r["detail"], r["system"], r["counted"], f'=IF(E{i}="",D{i},E{i})', r["cost"], f"=F{i}*G{i}"] for i, r in enumerate(tk, 2)], [30, 14, 40, 12, 12, 12, 12, 14], [None, None, None, n0, n0, n0, n2, n0], 3)
@@ -5263,7 +5258,7 @@ def inv_xlsx(df, c):
 
 # ---------- Tela ----------
 def page_inventory():
-    need("inventory_counts", "inventory_count_items", "ingredients", "composite_inventory", "composite_products", "production_batches", "production_events", "production_consumptions", "recipes", "recipe_items", "serving_tanks", "equipment", "breweries")
+    need("inventory_counts", "inventory_count_items", "ingredients", "production_batches", "production_events", "production_consumptions", "recipes", "recipe_items", "serving_tanks", "equipment", "breweries")
     title("Inventory", "Count what is there, compare it with the system, and close it with a report.")
     sec = sections("inv_sec", ["Count", "Reports"])
     {"Count": inv_count, "Reports": inv_reports}[sec]()
@@ -5271,10 +5266,10 @@ def page_inventory():
 
 def inv_metrics(df):
     s = inv_summary(df).set_index("grp")["value"]
-    c = st.columns(5)
+    c = st.columns(len(INV_GROUPS) + 1)
     for x, g in zip(c, INV_GROUPS):
         x.metric(g, money(s[g]), help="Liters in the tanks at the material cost of each batch" if g == "Beer in tanks" else None)
-    c[4].metric("Total", money(s.sum()))
+    c[-1].metric("Total", money(s.sum()))
 
 
 def inv_files(df, c, key):
@@ -5378,7 +5373,7 @@ def count_form(c):
             N, X = st.column_config.NumberColumn, st.column_config.TextColumn
             show = ["name", "detail", "category", *([] if blind else ["system"]), "counted", "unit"]
             st.data_editor(v[show], key=key, hide_index=True, placeholder="", width="stretch", height=min(38 + 35 * len(v), 560), disabled=[k for k in show if k != "counted"], on_change=count_changed, args=(cid, key, v.to_dict("records")),
-                           column_config={"name": X("Tank" if g == "Beer in tanks" else "Item"), "detail": X("Batch" if g == "Beer in tanks" else "Maker"), "category": X("Place" if g in INV_GROUPS[2:] else "Category"), "system": N("System", format="%.2f"), "counted": N("Counted", min_value=0.0, format="%.2f", help="Type the number. Delete it to mark as not counted"), "unit": X("Unit")})
+                           column_config={"name": X("Tank" if g == "Beer in tanks" else "Item"), "detail": X("Batch" if g == "Beer in tanks" else "Maker"), "category": X("Place" if g == "Beer in tanks" else "Category"), "system": N("System", format="%.2f"), "counted": N("Counted", min_value=0.0, format="%.2f", help="Type the number. Delete it to mark as not counted"), "unit": X("Unit")})
             st.caption("Each number is saved as you type it. If there is none left, type 0: an empty cell means not counted.")
         if st.session_state.get("inv_err"):
             st.error(st.session_state["inv_err"], icon=":material/error:")
