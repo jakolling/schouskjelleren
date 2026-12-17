@@ -81,12 +81,12 @@ SCHEMA = {
     "breweries": ("id_brewery", "name:T type:T address:T city:T state:T country:T postal_code:T contact_person:T contact_phone:T contact_email:T default_batch_size:F annual_capacity_hl:F status:T license_number:T established_date:D has_lab:I description:T created_date:Z"),
     "suppliers": ("id_supplier", "name:T contact_person:T phone:T email:T address:T city:T country:T website:T lead_days:F notes:T status:T created_date:Z"),
     "ingredients": ("id_ingredient", "name:T manufacturer:T category:T supplier_id:B supplier_name:T supplier:T origin:T unit:T stock:F unit_cost:F use_manual_cost:I unit_cost_manual:F manual_cost_notes:T manual_cost_updated:Z low_stock_threshold:F alpha_acid:F lot_number:T expiry_date:D cost_per_unit:F notes:T status:T last_updated:Z created_date:Z"),
-    "stock_movements": ("id_stock_move", "movement_date:Z ingredient_name:T delta_qty:F direction:T unit:T reason:T source:T destination:T ref_table:T ref_id:B batch_id:B prod_event_id:B order_id:B order_number:T created_by:T notes:T created_date:Z"),
+    "stock_movements": ("id_stock_move", "movement_date:Z ingredient_id:T ingredient_name:T delta_qty:F direction:T unit:T reason:T source:T destination:T ref_table:T ref_id:B batch_id:B prod_event_id:B order_id:B order_number:T created_by:T notes:T created_date:Z"),
     "purchases": ("id_purchase", "ingredient_id:T ingredient_name:T supplier_id:T supplier_name:T quantity:F unit:T total_cost:F purchase_date:D notes:T created_date:Z"),
     "purchase_orders": ("id_purchase_order", "transaction_type:T supplier:T order_number:T date:D freight_total:F notes:T recorded_by:T corrects_id:B expected_date:D created_date:Z"),
     "purchase_order_items": ("id_purchase_item", "purchase_order_id:B ingredient:T quantity:F unit:T unit_price:F freight_per_unit:F effective_unit_cost:F total_cost:F lot_number:T expiry_date:D created_date:Z"),
     "recipes": ("id_recipe", "name:T style:T batch_volume:F efficiency:F og:F fg:F abv:F ibus:F ebc:F brewery_id:T brewery_name:T tank_days:F description:T notes:T created_date:Z"),
-    "recipe_items": ("id_recipe_item", "recipe_id:T ingredient_name:T quantity:F unit:T notes:T"),
+    "recipe_items": ("id_recipe_item", "recipe_id:T ingredient_id:T ingredient_name:T quantity:F unit:T notes:T"),
     "production_orders": ("id_order", "id_recipe:T brewery_id:T planned_volume:F status:T start_date:D end_date:D equipment:T batch_id:T notes:T created_date:Z"),
     "production_batches": ("id_batch", "batch_code:T recipe_id:T recipe_name:T brewery_id:T planned_date:D planned_volume_l:F brewhouse:T status:T stage:T planned_vessel:T planned_end:D current_vessel:T volume_remaining_l:F brewed_volume_l:F og:F efficiency:F loss_l:F finished_date:D cancelled_reason:T cancelled_by:T cancelled_at:Z notes:T created_by:T created_date:Z"),
     "production_events": ("id_prod_event", "batch_id:B event_type:T event_date:Z from_vessel:T to_vessel:T notes:T meta:T created_by:T created_date:Z"),
@@ -399,7 +399,16 @@ class Tx:
         self.c.execute(text(f"DELETE FROM {t} WHERE {self.db.pk[t]} = :v"), {"v": self.db.key(t, id_)})
 
     def delete_where(self, t, col, v):
+        """Apaga as linhas de um pai. Compara como a leitura: um id antigo gravado como '3.0' ou na coluna antiga é o mesmo '3'."""
         self.touched.add(t)
+        olds = [c for c in ALIASES.get(t, {}).get(col, []) if c in self.db.cols[t]]
+        if is_id(t, col) and (olds or self.db.cols[t].get(col) == "T"):
+            pk = self.db.pk[t]
+            rows = self.rows(f"SELECT {', '.join(dict.fromkeys([pk, col, *olds]))} FROM {t}")
+            ids = [r[pk] for r in rows if next((s for s in (sid(r[c]) for c in (col, *olds)) if s), "") == sid(v)]
+            if ids:
+                self.c.execute(text(f"DELETE FROM {t} WHERE {pk} = :i"), [{"i": i} for i in ids])
+            return
         self.c.execute(text(f"DELETE FROM {t} WHERE {col} = :v"), {"v": self.db.value(t, col, v)})
 
     def get(self, t, id_):
@@ -578,6 +587,16 @@ def ing_index():
     return out
 
 
+def ing_ids():
+    return {r["id_ingredient"]: r for r in ingredients().to_dict("records")}
+
+
+def ing_row(name, iid, idx, ids):
+    """O ingrediente pelo id, se o nome ainda confere (dois fornecedores podem ter o mesmo nome); senão, pelo nome."""
+    r = ids.get(sid(iid))
+    return r if r and norm(r["name"]) == norm(name) else idx.get(norm(name))
+
+
 def move_stock(t, moves, **ctx):
     """Soma as variações no estoque e registra cada uma no histórico.
 
@@ -593,7 +612,7 @@ def move_stock(t, moves, **ctx):
                 [{"d": d, "i": t.db.key("ingredients", r["id_ingredient"])} for r, d in moves])
     when = ctx.pop("movement_date", None) or now()
     src, dst = ctx.pop("source", None), ctx.pop("destination", None)
-    t.insert_many("stock_movements", [{"movement_date": when, "ingredient_name": r["name"], "delta_qty": d, "direction": "IN" if d > 0 else "OUT",
+    t.insert_many("stock_movements", [{"movement_date": when, "ingredient_id": r["id_ingredient"], "ingredient_name": r["name"], "delta_qty": d, "direction": "IN" if d > 0 else "OUT",
                                        "unit": r["unit"], "source": src or ("Adjustment" if d > 0 else "Inventory"),
                                        "destination": dst or ("Inventory" if d > 0 else "Adjustment"), "created_by": t.user, **ctx} for r, d in moves])
 
@@ -713,15 +732,18 @@ def purchases_flat():
 
 # ---------- Receitas ----------
 def recipe_items(rid):
+    """Itens da receita. A coluna ing é o ingrediente exato; itens antigos só têm o nome."""
     ri = T("recipe_items")
-    return ri[ri["recipe_id"] == sid(rid)]
+    ri = ri[ri["recipe_id"] == sid(rid)]
+    idx, ids = ing_index(), ing_ids()
+    return ri.assign(ing=pd.Series([(ing_row(n, i, idx, ids) or {}).get("id_ingredient") or f"?{n}" for n, i in zip(ri["ingredient_name"], ri["ingredient_id"])], index=ri.index, dtype=object))
 
 
 def recipe_cost(rid):
     """(custo total, itens sem cadastro ou com unidade incompatível)."""
-    idx, total, bad = ing_index(), 0.0, []
+    ids, total, bad = ing_ids(), 0.0, []
     for r in recipe_items(rid).to_dict("records"):
-        row = idx.get(norm(r["ingredient_name"]))
+        row = ids.get(r["ing"])
         q = convert(num(r["quantity"]), r["unit"], row["unit"]) if row else None
         if q is None:
             bad.append(r["ingredient_name"])
@@ -733,7 +755,7 @@ def recipe_cost(rid):
 def save_recipe(rid, d, lines):
     if not d["name"].strip():
         raise UserError("Give the recipe a name.")
-    if d["fg"] >= d["og"]:
+    if d["og"] > 0 and d["fg"] >= d["og"]:  # receita sem OG ainda pode ser gravada
         raise UserError("FG must be lower than OG.")
     if not lines:
         raise UserError("Add at least one ingredient with a quantity.")
@@ -749,7 +771,7 @@ def save_recipe(rid, d, lines):
                 t.c.execute(text("UPDATE composite_product_items SET component_name = :n WHERE component_name = :o AND LOWER(component_type) = 'beer'"), {"n": d["name"], "o": old})
         else:
             rid = t.insert("recipes", d)
-        t.insert_many("recipe_items", [{"recipe_id": rid, "ingredient_name": x["name"], "quantity": x["qty"], "unit": x["unit"]} for x in lines])
+        t.insert_many("recipe_items", [{"recipe_id": rid, "ingredient_id": x.get("id") or "", "ingredient_name": x["name"], "quantity": x["qty"], "unit": x["unit"]} for x in lines])
     return rid
 
 
@@ -1322,12 +1344,12 @@ def undo_last(b):
             t.delete_where("composite_inventory", "prod_event_id", eid)
             t.delete_where("production_keg_runs", "prod_event_id", eid)
         # O histórico de estoque é a fonte da verdade: devolve exatamente o que saiu
-        idx = ing_index()
-        mv = t.rows("SELECT ingredient_name, SUM(delta_qty) AS d FROM stock_movements WHERE prod_event_id = :e GROUP BY ingredient_name", e=int(eid))
-        lost = [r["ingredient_name"] for r in mv if norm(r["ingredient_name"]) not in idx]
+        idx, ids = ing_index(), ing_ids()
+        mv = t.rows("SELECT ingredient_id, ingredient_name, SUM(delta_qty) AS d FROM stock_movements WHERE prod_event_id = :e GROUP BY ingredient_id, ingredient_name", e=int(eid))
+        lost = [r["ingredient_name"] for r in mv if not ing_row(r["ingredient_name"], r["ingredient_id"], idx, ids)]
         if lost:
             raise UserError("These ingredients no longer exist, so the stock can't be returned: " + ", ".join(lost))
-        move_stock(t, [(idx[norm(r["ingredient_name"])], -num(r["d"])) for r in mv], reason=f"Undo {kind}", source=f"Batch #{b['id_batch']} (undo)", destination="Inventory", batch_id=b["id_batch"],
+        move_stock(t, [(ing_row(r["ingredient_name"], r["ingredient_id"], idx, ids), -num(r["d"])) for r in mv], reason=f"Undo {kind}", source=f"Batch #{b['id_batch']} (undo)", destination="Inventory", batch_id=b["id_batch"],
                    ref_table="production_batches", ref_id=b["id_batch"])
         t.delete_where("production_consumptions", "prod_event_id", eid)
         t.delete("production_events", eid)
@@ -1440,7 +1462,7 @@ def materials_plan(days=60):
 
     Devolve (tabela por ingrediente, nomes sem cadastro, faltas por lote).
     """
-    idx, lim, plan = ing_index(), today() + timedelta(days=days), schedule()
+    idx, by, lim, plan = ing_index(), ing_ids(), today() + timedelta(days=days), schedule()
     vols = T("recipes").set_index("id_recipe")["batch_volume"].to_dict()
     use, unknown = {}, set()
     for x in plan:
@@ -1448,7 +1470,7 @@ def materials_plan(days=60):
             continue
         k = x["volume"] / vols[x["recipe_id"]] if num(vols.get(x["recipe_id"])) > 0 else 1
         for it in recipe_items(x["recipe_id"]).to_dict("records"):
-            r = idx.get(norm(it["ingredient_name"]))
+            r = by.get(it["ing"])
             q = convert(num(it["quantity"]) * k, it["unit"], r["unit"]) if r else None
             if q is None:
                 unknown.add(it["ingredient_name"])
@@ -1476,7 +1498,6 @@ def materials_plan(days=60):
         if r:
             come.setdefault(r["id_ingredient"], []).append((max(as_date(o["expected_date"], today() + timedelta(days=7)), today()), 0, convert(num(o["quantity"]), o["unit"], r["unit"]) or 0, ""))
     lead = {i: num(v, 7) if num(v) > 0 else 7 for i, v in T("suppliers").set_index("id_supplier")["lead_days"].items()}
-    by = {r["id_ingredient"]: r for r in idx.values()}
     rows, missing = [], {}
     for i, ev in use.items():
         r, bal, first = by[i], by[i]["stock"], None
@@ -2719,7 +2740,7 @@ def form_brew(r, kind):
         st.caption(f"Scaled from the {fmt(base)} L recipe to {fmt(vol)} L.")
     init = []
     for x in recipe_items(r["recipe_id"]).to_dict("records"):
-        i = ing.key(x["ingredient_name"])
+        i = x["ing"]
         u = ing.unit(i) or x["unit"]
         q = convert(num(x["quantity"]) * scale, x["unit"], u)
         init.append({"item": i, "qty": round(q if q is not None else num(x["quantity"]) * scale, 3), "unit": u})
@@ -3116,9 +3137,9 @@ def new_batch():
     bh = c[1].selectbox("Brewhouse", sysm, index=0 if sysm else None, accept_new_options=True, placeholder="Choose or type a name", key=f"{k}_b")
     code = c[2].text_input("Batch code", placeholder="Leave empty to use the batch number", max_chars=50, key=f"{k}_c")
     notes = c[3].text_input("Notes", key=f"{k}_o")
-    scale, idx, short = vol / num(r["batch_volume"]) if num(r["batch_volume"]) else 1, ing_index(), []
+    scale, idx, short = vol / num(r["batch_volume"]) if num(r["batch_volume"]) else 1, ing_ids(), []
     for x in recipe_items(rid).to_dict("records"):
-        w = idx.get(norm(x["ingredient_name"]))
+        w = idx.get(x["ing"])
         q = convert(num(x["quantity"]) * scale, x["unit"], w["unit"]) if w else None
         if q is not None and q > w["stock"] + 1e-9:
             short.append(f"{fmt(q - w['stock'])} {w['unit']} {w['name']}")
@@ -3239,7 +3260,8 @@ def recipe_library():
     with a:
         h("Ingredients")
         it = recipe_items(rid)
-        ids = [ing.key(n) for n in it["ingredient_name"]]
+        ids = list(it["ing"])
+        it = it.assign(ingredient_name=[ing.label(i) if i in ing.by else n for i, n in zip(ids, it["ingredient_name"])])
         cst = [(convert(num(q), u, ing.unit(i)) or 0) * ing.cost(i) for q, u, i in zip(it["quantity"], it["unit"], ids)]
         stk = [f"{fmt(ing.by[i]['stock'])} {ing.unit(i)}" if i in ing.by else "Not registered" for i in ids]
         table(it.assign(c=cst, s=stk), {"ingredient_name": ("Ingredient", "t"), "quantity": ("Qty", "n2"), "unit": ("Unit", "t"), "s": ("In stock", "t"), "c": (f"Cost, {CUR}", "n0")}, empty="This recipe has no ingredients.")
@@ -3294,7 +3316,7 @@ def recipe_form(rid, clone=None):
     ibu, ebc = g(c[4], "IBU", "ibus", 25.0, 1.0), g(c[5], "Color, EBC", "ebc", 8.0, 1.0)
     desc = st.text_area("Description", r.get("description", ""), key=f"{k}_d", height=90)
     ing = Ing()
-    init = [{"item": ing.key(x["ingredient_name"]), "qty": num(x["quantity"]), "unit": x["unit"]} for x in recipe_items(src).to_dict("records")] if src else None
+    init = [{"item": x["ing"], "qty": num(x["quantity"]), "unit": x["unit"]} for x in recipe_items(src).to_dict("records")] if src else None
     # quantidades ficam na unidade do cadastro do ingrediente
     for x in init or []:
         q = convert(x["qty"], x["unit"], ing.unit(x["item"])) if x["item"] in ing.by else None
@@ -3305,6 +3327,10 @@ def recipe_form(rid, clone=None):
     def hint(i, q):
         return (f"{money(q * ing.cost(i), 2)}." if q else "", False) if i in ing.by else ("not registered in Ingredients", True)
     ls = lines(k, ing.opts, ing.label, ing.unit, init, hint=hint)
+    seen = [x["item"] for x in ls]
+    twice = list(dict.fromkeys(ing.label(i) for i in seen if seen.count(i) > 1))
+    if twice:
+        st.warning(f"On more than one line: {', '.join(twice)}. That's fine for hops added at different times. If a line is left over from an earlier save, remove it with the x.")
     cost = sum(x["qty"] * ing.cost(x["item"]) for x in ls)
     st.write(f"**{fmt(abv(og, fg), 1)} %** ABV. Materials **{money(cost)}**" + (f", **{money(cost / vol, 2)}** per liter." if vol else "."))
     with st.container(horizontal=True):
@@ -3314,7 +3340,7 @@ def recipe_form(rid, clone=None):
             def after(i):
                 clear_lines(k)
                 st.session_state.update(rec_edit=None, rec_clone=None, _goto_rec="Library", _rec_sel=i)
-            act(lambda: save_recipe(rid, d, [{"name": ing.by[x["item"]]["name"] if x["item"] in ing.by else x["item"][1:], "qty": x["qty"], "unit": x["unit"]} for x in ls]), f"{name} saved.", after)
+            act(lambda: save_recipe(rid, d, [{"id": x["item"] if x["item"] in ing.by else "", "name": ing.by[x["item"]]["name"] if x["item"] in ing.by else x["item"][1:], "qty": x["qty"], "unit": x["unit"]} for x in ls]), f"{name} saved.", after)
         if (rid or clone) and st.button("Discard changes", key=f"{k}_cx"):
             clear_lines(k)
             st.session_state.update(rec_edit=None, rec_clone=None, _goto_rec="Library", **({"_rec_sel": src} if src else {}))
@@ -3560,7 +3586,7 @@ def ing_history():
                         with tx() as t:
                             x = t.get("stock_movements", m)
                             t.delete("stock_movements", m)
-                            r = ing_index().get(norm(x["ingredient_name"]))
+                            r = ing_row(x["ingredient_name"], x.get("ingredient_id"), ing_index(), ing_ids())
                             if rev and r:
                                 t.touched.add("ingredients")
                                 t.c.execute(text(f"UPDATE ingredients SET stock = COALESCE(stock, 0) - :d WHERE {t.db.pk['ingredients']} = :i"), {"d": num(x["delta_qty"]), "i": t.db.key("ingredients", r["id_ingredient"])})
