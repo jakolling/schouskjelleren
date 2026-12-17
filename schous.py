@@ -1,14621 +1,3823 @@
-# Brewery Manager - Multi-user Streamlit app (Postgres/Neon)
-import streamlit as st
+"""Schous Brewery Manager: production, stock, purchases, products and orders.
+
+Como rodar:   streamlit run schous.py
+Configuração: .streamlit/secrets.toml OU variáveis de ambiente (ver HOSTING.md)
+Banco:        Postgres (DATABASE_URL). Sem DATABASE_URL, usa um arquivo SQLite local.
+
+Mapa do arquivo
+  1. Núcleo      configuração, esquema do banco, cache, transações, login
+  2. Regras      estoque, custo médio, brassagem, envase, pedidos, backup, PDF
+  3. Interface   componentes reutilizáveis (tabelas, linhas de itens, tanques)
+  4. Páginas     uma função por página
+"""
+import base64
+import calendar
+import hmac
+import html
+import io
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import bcrypt
 import pandas as pd
-import numpy as np
-from datetime import datetime, date, timedelta
-import io
-from pathlib import Path
 import plotly.graph_objects as go
+import streamlit as st
 from plotly.subplots import make_subplots
-import plotly.express as px
-import calendar
-import html
-import re
-import os
-import tempfile
-import json
+from sqlalchemy import create_engine, event, text
 
-# -----------------------------
-# AUTH + CONFIGURAÇÃO DO BANCO DE DADOS (Multiusuário)
-# -----------------------------
-# ✅ Leitura para todos os usuários autenticados
-# ✅ Escrita APENAS para o usuário com role="admin"
-#
-# IMPORTANTE:
-# - Configure usuários/senhas (hash bcrypt) e cookie em .streamlit/secrets.toml
-# - Configure DATABASE_URL (Postgres recomendado). Ex:
-#   DATABASE_URL="postgresql+psycopg2://USER:PASSWORD@HOST:5432/DBNAME"
-from sqlalchemy import create_engine, text as sql_text
-from sqlalchemy.engine import Engine
+log = logging.getLogger("schous")
+if int(pd.__version__.split(".")[0]) < 3:
+    pd.options.mode.copy_on_write = True  # permite compartilhar o cache sem copiar
 
-st.set_page_config(
-    page_title="Brewery Manager",
-    page_icon="⭐",
-    layout="wide"
-)
+st.set_page_config(page_title="Schous Brewery Manager", page_icon=":material/sports_bar:", layout="wide")
 
-def render_status_badge(status: str | None) -> str:
-    """Return a small HTML badge for common statuses."""
-    s = (status or "").strip() or "N/A"
-    s_low = s.lower()
 
-    # Map common statuses to CSS classes
-    if s_low in {"active", "enabled", "open", "in stock", "available"}:
-        cls = "badge-green"
-    elif s_low in {"inactive", "disabled", "closed", "out of stock", "unavailable"}:
-        cls = "badge-gray"
-    elif s_low in {"planned", "draft"}:
-        cls = "badge-blue"
-    elif s_low in {"in progress", "brewing", "fermenting"}:
-        cls = "badge-orange"
-    elif s_low in {"completed", "done", "finished"}:
-        cls = "badge-green"
-    elif s_low in {"cancelled", "canceled", "error"}:
-        cls = "badge-red"
-    else:
-        cls = "badge-gray"
-
-    return f"<span class='status-badge {cls}'>{s}</span>"
-
-def _to_python_scalar(value):
-    """Convert numpy/pandas scalar types to plain Python types (psycopg2 can't adapt numpy.*)."""
-    if value is None:
-        return None
+# =====================================================================
+# 1. NÚCLEO
+# =====================================================================
+def setting(name, default=None):
+    """Lê uma configuração dos secrets (raiz ou seção [app]) ou do ambiente."""
     try:
-        # Treat NaN/NaT as None
-        if pd.isna(value):
-            return None
+        if name in st.secrets:
+            return st.secrets[name]
+        app = st.secrets.get("app", {})
+        if name.lower() in app:
+            return app[name.lower()]
     except Exception:
-        pass
-
-    # numpy scalar types
-    try:
-        if isinstance(value, (np.integer,)):
-            return int(value)
-        if isinstance(value, (np.floating,)):
-            return float(value)
-        if isinstance(value, (np.bool_,)):
-            return bool(value)
-        if isinstance(value, (np.datetime64,)):
-            v = pd.to_datetime(value, errors="coerce")
-            return None if pd.isna(v) else v.to_pydatetime()
-    except Exception:
-        pass
-
-    # pandas Timestamp
-    try:
-        if isinstance(value, pd.Timestamp):
-            return value.to_pydatetime()
-    except Exception:
-        pass
-
-    # datetime/date are fine; strings/floats/ints fine
-    return value
-
-def _auth_users():
-    """Return configured users from Streamlit secrets (optional).
-
-    If auth is not configured, returns an empty dict and the app will run
-    in guest visualization mode only.
-    """
-    try:
-        return st.secrets["auth"]["credentials"]["usernames"]
-    except Exception:
-        return {}
-
-def _check_password(plain: str, hashed: str) -> bool:
-    try:
-        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
-    except Exception:
-        return False
-
-def auth_sidebar():
-    """Optional admin login + session mode control.
-
-    Default behavior (no login):
-      - Guest access
-      - Visualization mode ON (read-only)
-
-    If an admin logs in:
-      - Visualization mode can be toggled off to enable edits
-    """
-
-    # Default to guest visualization mode
-    if not st.session_state.get("logged_in"):
-        st.session_state.setdefault("visualization_mode", True)
-
-    with st.sidebar:
-        st.markdown("### Session")
-
-        if st.session_state.get("logged_in"):
-            role = st.session_state.get("auth_role", "viewer")
-            name = st.session_state.get("auth_name", "user")
-            mode = "Visualization" if is_visualization_mode() else "Edit"
-
-            st.caption(f"Signed in as: {name} ({role})")
-            st.caption(f"Mode: {mode}")
-
-            if role == "admin":
-                st.toggle(
-                    "👁️ Visualization mode",
-                    key="visualization_mode",
-                    help="Read-only: disables all database writes for this session.",
-                )
-            else:
-                st.session_state["visualization_mode"] = True
-
-            if st.button("🚪 Sign out"):
-                for k in ["logged_in", "auth_user", "auth_name", "auth_role", "visualization_mode"]:
-                    st.session_state.pop(k, None)
-                # back to guest visualization
-                st.session_state["visualization_mode"] = True
-                st.rerun()
-
-            # -----------------------------
-            # Admin tools: upload / restore Excel backup
-            # -----------------------------
-            if role == "admin":
-                st.divider()
-                st.markdown("### Admin tools")
-
-                with st.expander("📦 Upload / restore backup (.xlsx)", expanded=False):
-                    st.caption("Upload an Excel backup (same format as Export). You can save it to the server and/or restore the database from it.")
-
-                    uploaded = st.file_uploader(
-                        "Backup file (.xlsx)",
-                        type=["xlsx"],
-                        key="admin_backup_uploader",
-                        help="Tip: edit prices in the Excel file, then upload and restore.",
-                    )
-
-                    note = st.text_input("Note (optional)", value="", key="admin_backup_note")
-
-                    confirm = st.checkbox(
-                        "I understand this will overwrite the database tables from the backup.",
-                        value=False,
-                        key="admin_backup_confirm",
-                    )
-
-                    col_a, col_b = st.columns(2)
-                    if uploaded is not None:
-                        try:
-                            xls = pd.ExcelFile(uploaded)
-                            st.write("Sheets detected:", ", ".join(xls.sheet_names))
-                        except Exception:
-                            st.warning("Could not read the Excel file preview. You can still try saving/restoring.")
-
-                        with col_a:
-                            if st.button("💾 Save backup to server", use_container_width=True):
-                                require_admin_action()
-                                backup_id = save_admin_backup_to_db(uploaded.getvalue(), uploaded.name, note.strip() or None)
-                                st.success(f"Backup saved (id={backup_id}).")
-
-                        with col_b:
-                            if st.button("♻️ Restore database now", use_container_width=True, disabled=not confirm):
-                                require_admin_action()
-                                backup_id = save_admin_backup_to_db(uploaded.getvalue(), uploaded.name, note.strip() or None)
-                                result = restore_from_excel_backup_bytes(uploaded.getvalue())
-                                st.success(f"Restore completed. Saved backup id={backup_id}.")
-                                st.json(result)
-                                st.rerun()
-
-                    st.markdown("#### Saved backups")
-                    backups_df = list_admin_backups()
-                    if backups_df.empty:
-                        st.caption("No backups saved yet.")
-                    else:
-                        options = [
-                            (
-                                int(row["id_backup"]),
-                                f'#{int(row["id_backup"])} — {row["filename"]} — {row.get("uploaded_at", "")}'
-                            )
-                            for _, row in backups_df.iterrows()
-                        ]
-                        sel_label = st.selectbox(
-                            "Choose a saved backup",
-                            options=[lbl for _, lbl in options],
-                            key="admin_backup_select",
-                        )
-                        sel_id = int([bid for bid, lbl in options if lbl == sel_label][0])
-
-                        if st.button("♻️ Restore selected backup", disabled=not confirm, use_container_width=True):
-                            require_admin_action()
-                            b = load_admin_backup_bytes(sel_id)
-                            result = restore_from_excel_backup_bytes(b)
-                            st.success("Restore completed.")
-                            st.json(result)
-                            st.rerun()
+        pass  # sem secrets.toml
+    return os.getenv(name, default)
 
 
-        else:
-            # Guest
-            st.caption("Signed in as: Guest")
-            st.caption("Mode: Visualization (read-only)")
-
-            users = _auth_users()
-            if users:
-                with st.expander("Admin login", expanded=False):
-                    with st.form("admin_login_form", clear_on_submit=False):
-                        username = st.text_input("Username", value="", placeholder="ex: admin")
-                        password = st.text_input("Password", value="", type="password")
-                        submitted = st.form_submit_button("Sign in")
-
-                    if submitted:
-                        if username not in users:
-                            st.error("Invalid username or password.")
-                            # st.stop()  # disabled
-                        user_cfg = users[username]
-                        if not _check_password(password, user_cfg.get("password", "")):
-                            st.error("Invalid username or password.")
-                            # st.stop()  # disabled
-
-                        role = user_cfg.get("role", "viewer")
-                        st.session_state["logged_in"] = True
-                        st.session_state["auth_user"] = username
-                        st.session_state["auth_name"] = user_cfg.get("name", username)
-                        st.session_state["auth_role"] = role
-
-                        # viewers remain read-only; admins default to edit mode
-                        st.session_state["visualization_mode"] = (role != "admin")
-                        st.success("Signed in!")
-                        st.rerun()
-            else:
-                st.info("Admin login is not configured (missing [auth] in secrets).")
-
-DEFAULT_SQLITE_FILE = os.getenv("SQLITE_FILE", "brewery_database.db")
-
-def get_database_url() -> str:
-    """Retorna a URL do banco (Postgres recomendado)."""
-    # Prioridade: secrets -> env -> sqlite local
-    if hasattr(st, "secrets") and "DATABASE_URL" in st.secrets:
-        return st.secrets["DATABASE_URL"]
-    if os.getenv("DATABASE_URL"):
-        return os.getenv("DATABASE_URL")
-    return f"sqlite:///{DEFAULT_SQLITE_FILE}"
-
-@st.cache_resource
-
-def get_engine() -> Engine:
-    """Engine compartilhado (pool de conexões) para suportar múltiplos usuários."""
-    db_url = get_database_url()
-    # pool_pre_ping evita conexões “mortas”
-    return create_engine(db_url, pool_pre_ping=True)
-
-# -----------------------------
-# PERFORMANCE HELPERS
-# -----------------------------
-
-def _get_db_version() -> int:
-    return int(st.session_state.get("db_version", 0) or 0)
-
-def bump_db_version() -> None:
-    st.session_state["db_version"] = _get_db_version() + 1
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _get_table_columns_cached(table_name: str, dialect: str) -> list[str]:
-    """Cache table columns to avoid repeated information_schema/PRAGMA hits."""
-    engine = get_engine()
-    cols: list[str] = []
-    try:
-        with engine.connect() as conn:
-            if dialect in {"postgresql", "postgres"}:
-                rows = conn.execute(
-                    sql_text(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = :t"
-                    ),
-                    {"t": table_name},
-                ).fetchall()
-                cols = [r[0] for r in rows]
-            else:
-                rows = conn.execute(sql_text(f"PRAGMA table_info({table_name})")).fetchall()
-                cols = [r[1] for r in rows]
-    except Exception:
-        cols = []
-    return cols
-
-def get_table_columns(table_name: str) -> list[str]:
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-    cols = _get_table_columns_cached(table_name, dialect)
-    return cols if cols else []
-
-# Backwards-compat helper
-# Some parts of the app historically called `get_table_columns_cached(table_name, dialect)`.
-# We keep a thin wrapper so older code paths don't crash.
-def get_table_columns_cached(table_name: str, dialect: str | None = None) -> list[str]:
-    engine = get_engine()
-    d = (dialect or engine.dialect.name).lower()
-    cols = _get_table_columns_cached(table_name, d)
-    return cols if cols else []
+def flag(name, default=False):
+    return str(setting(name, default)).strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _first_existing(cols: list[str], candidates: list[str]) -> str | None:
-    """Return the first candidate that exists in cols (case-insensitive)."""
-    if not cols:
-        return None
-    s = {str(c).lower() for c in cols}
-    for cand in candidates:
-        if str(cand).lower() in s:
-            # return the original col name from cols to preserve case
-            for c in cols:
-                if str(c).lower() == str(cand).lower():
-                    return c
-            return cand
-    return None
+TZ = ZoneInfo(str(setting("APP_TZ", "Europe/Oslo")))
+CUR = str(setting("CURRENCY", "NOK"))
+CACHE_TTL = int(setting("CACHE_TTL", 600))
 
-def _normalize_id_value(v):
-    """Normalize ids for safe comparisons (e.g., 1.0 -> '1', UUID/text unchanged)."""
-    if v is None:
+
+def now():
+    """Hora local, sem fuso. O banco guarda a hora de parede como se fosse UTC."""
+    return datetime.now(TZ).replace(tzinfo=None, microsecond=0)
+
+
+def today():
+    return now().date()
+
+
+# ---------- Esquema ----------
+# T texto, F decimal, I inteiro, B id, D data, Z data e hora, X bytes
+SCHEMA = {
+    "breweries": ("id_brewery", "name:T type:T address:T city:T state:T country:T postal_code:T contact_person:T contact_phone:T contact_email:T default_batch_size:F annual_capacity_hl:F status:T license_number:T established_date:D has_lab:I description:T created_date:Z"),
+    "suppliers": ("id_supplier", "name:T contact_person:T phone:T email:T address:T city:T country:T website:T notes:T status:T created_date:Z"),
+    "ingredients": ("id_ingredient", "name:T manufacturer:T category:T supplier_id:B supplier_name:T supplier:T origin:T unit:T stock:F unit_cost:F use_manual_cost:I unit_cost_manual:F manual_cost_notes:T manual_cost_updated:Z low_stock_threshold:F alpha_acid:F lot_number:T expiry_date:D cost_per_unit:F notes:T status:T last_updated:Z created_date:Z"),
+    "stock_movements": ("id_stock_move", "movement_date:Z ingredient_name:T delta_qty:F direction:T unit:T reason:T source:T destination:T ref_table:T ref_id:B batch_id:B prod_event_id:B order_id:B order_number:T created_by:T notes:T created_date:Z"),
+    "purchases": ("id_purchase", "ingredient_id:T ingredient_name:T supplier_id:T supplier_name:T quantity:F unit:T total_cost:F purchase_date:D notes:T created_date:Z"),
+    "purchase_orders": ("id_purchase_order", "transaction_type:T supplier:T order_number:T date:D freight_total:F notes:T recorded_by:T corrects_id:B created_date:Z"),
+    "purchase_order_items": ("id_purchase_item", "purchase_order_id:B ingredient:T quantity:F unit:T unit_price:F freight_per_unit:F effective_unit_cost:F total_cost:F created_date:Z"),
+    "recipes": ("id_recipe", "name:T style:T batch_volume:F efficiency:F og:F fg:F abv:F ibus:F ebc:F brewery_id:T brewery_name:T description:T notes:T created_date:Z"),
+    "recipe_items": ("id_recipe_item", "recipe_id:T ingredient_name:T quantity:F unit:T notes:T"),
+    "production_orders": ("id_order", "id_recipe:T brewery_id:T planned_volume:F status:T start_date:D end_date:D equipment:T batch_id:T notes:T created_date:Z"),
+    "production_batches": ("id_batch", "batch_code:T recipe_id:T recipe_name:T brewery_id:T planned_date:D planned_volume_l:F brewhouse:T status:T stage:T current_vessel:T volume_remaining_l:F brewed_volume_l:F og:F efficiency:F loss_l:F finished_date:D cancelled_reason:T cancelled_by:T cancelled_at:Z notes:T created_by:T created_date:Z"),
+    "production_events": ("id_prod_event", "batch_id:B event_type:T event_date:Z from_vessel:T to_vessel:T notes:T meta:T created_by:T created_date:Z"),
+    "production_consumptions": ("id_consumption", "batch_id:B prod_event_id:B ingredient_id:T ingredient_name:T quantity:F unit:T unit_cost:F total_cost:F meta:T created_date:Z"),
+    "production_keg_runs": ("id_keg_run", "batch_id:B prod_event_id:B product_name:T keg_size_l:F keg_count:I beer_volume_l:F packaging_item:T packaging_qty:F warehouse:T estimated_cost:F actual_cost:F composite_id:B composite_name:T units_produced:F output_unit:T notes:T created_date:Z"),
+    "composite_products": ("id_composite", "name:T sku:T recipe_id:T recipe_name:T output_unit:T beer_liters_per_unit:F manual_unit_price:F price_currency:T kegging_unit_cost:F unit_price_source:T last_unit_price_update:Z notes:T status:T created_date:Z"),
+    "composite_product_items": ("id_composite_item", "composite_id:B component_type:T component_name:T quantity:F unit:T notes:T created_date:Z"),
+    "composite_inventory": ("id_composite_inventory", "composite_id:B composite_name:T warehouse:T quantity_units:F movement_date:Z reason:T unit_cost:F total_cost:F currency:T sales_order_id:B prod_event_id:B notes:T created_date:Z"),
+    "deposits": ("id_deposit", "name:T address:T city:T country:T notes:T status:T created_date:Z"),
+    "customers": ("id_customer", "name:T org_no:T email:T phone:T billing_address:T delivery_address:T notes:T status:T created_date:Z"),
+    "sales_orders": ("id_sales_order", "order_no:T order_date:D delivery_date:D customer_id:B customer_name:T deposit_id:B deposit_name:T status:T currency:T subtotal:F total:F confirmed_date:D fulfilled_date:D notes:T created_by:T created_date:Z"),
+    "sales_order_items": ("id_sales_order_item", "sales_order_id:B product_id:B product_name:T quantity:F unit:T unit_price:F line_total:F notes:T created_date:Z"),
+    "calendar_events": ("id_event", "title:T event_type:T start_date:D end_date:D equipment:T batch_id:T notes:T created_by:T created_date:Z"),
+    "equipment": ("id_equipment", "brewery_id:T name:T type:T capacity_liters:F unit:T manufacturer:T model:T serial_number:T material:T status:T install_date:D next_maintenance:D cleaning_frequency:T cleaning_due:D pressure_rating:F has_jacket:I has_sight_glass:I notes:T created_date:Z"),
+    "tasks": ("id_task", "title:T task_type:T equipment:T due_date:D priority:T description:T status:T done_date:D created_by:T created_date:Z"),
+    "team_members": ("id_member", "name:T role:T email:T phone:T status:T notes:T created_date:Z"),
+    "admin_backups": ("id_backup", "filename:T uploaded_at:Z uploaded_by:T note:T content:X"),
+}
+PK = {t: v[0] for t, v in SCHEMA.items()}
+COLS = {t: dict(c.split(":") for c in v[1].split()) for t, v in SCHEMA.items()}
+DATA_TABLES = [t for t in SCHEMA if t != "admin_backups"]
+# Bancos antigos podem ter outro nome para a chave primária
+PK_ALIASES = {"recipes": ["id_receipt"], "recipe_items": ["id_item"], "composite_products": ["id_composite_product"]}
+# Colunas antigas equivalentes: lidas quando a principal está vazia, gravadas em conjunto
+ALIASES = {
+    "recipes": {"name": ["recipe_name"], "style": ["beer_style"], "batch_volume": ["batch_size"], "description": ["notes"],
+                "efficiency": ["brewhouse_efficiency", "brew_efficiency", "bh_efficiency", "efficiency_pct", "efficiency_percent"],
+                "og": ["target_og", "og_target", "original_gravity"], "fg": ["target_fg", "fg_target", "final_gravity"],
+                "ibus": ["ibu"], "ebc": ["color_ebc", "srm"], "brewery_id": ["id_brewery", "target_brewery_id"], "brewery_name": ["target_brewery_name"]},
+    "recipe_items": {"recipe_id": ["id_recipe", "id_receipt"], "ingredient_name": ["ingredient"]},
+    "composite_products": {"recipe_id": ["beer_recipe_id"], "recipe_name": ["beer_recipe_name"]},
+    "ingredients": {"supplier_name": ["supplier"], "unit_cost": ["cost_per_unit"]},
+    "equipment": {"capacity_liters": ["capacity"]},
+    "purchases": {"ingredient_name": ["ingredient"], "supplier_name": ["supplier"], "purchase_date": ["date"]},
+}
+DEFAULTS = {"status": "Active"}
+PG_TYPE = {"T": "TEXT", "F": "DOUBLE PRECISION", "I": "INTEGER", "B": "BIGINT", "D": "DATE", "Z": "TIMESTAMPTZ", "X": "BYTEA"}
+LITE_TYPE = {"T": "TEXT", "F": "REAL", "I": "INTEGER", "B": "INTEGER", "D": "DATE", "Z": "TIMESTAMP", "X": "BLOB"}
+
+
+class UserError(Exception):
+    """Erro com mensagem feita para quem está usando o app."""
+
+
+def txt(v):
+    if v is None or v is pd.NaT or (isinstance(v, float) and v != v):
         return ""
-    try:
-        if pd.isna(v):
-            return ""
-    except Exception:
-        pass
-    # floats like 1.0 coming from pandas when ints have NaNs
-    try:
-        if isinstance(v, float) and v.is_integer():
-            return str(int(v))
-    except Exception:
-        pass
-    return str(v).strip()
+    s = str(v).strip()
+    return "" if s.lower() in {"nan", "none", "nat", "<na>"} else s
 
-def get_recipe_items_for_recipe(recipe_id) -> pd.DataFrame:
-    """Fetch recipe_items for a recipe directly from DB (bypasses get_all_data cache)."""
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
+
+def num(v, default=0.0):
     try:
-        recipe_items_cols = get_table_columns_cached('recipe_items', dialect) or []
-        fk_col = _first_existing(recipe_items_cols, ['recipe_id', 'id_recipe', 'id_receipt', 'recipe', 'recipe_fk', 'fk_recipe']) or 'recipe_id'
-        # safest: compare as text
-        q = f"SELECT * FROM recipe_items WHERE CAST({fk_col} AS TEXT) = :rid"
-        return query_to_df(q, {"rid": str(recipe_id)})
-    except Exception:
-        # fallback to cached snapshot
-        data = get_all_data()
-        df = data.get("recipe_items", pd.DataFrame())
-        if df is None or df.empty:
-            return pd.DataFrame()
-        # best effort filter
-        fk = _col(df, 'recipe_id', 'id_recipe', 'id_receipt')
-        if fk:
-            ridn = _normalize_id_value(recipe_id)
-            return df[df[fk].apply(_normalize_id_value) == ridn].copy()
+        f = float(v)
+        return default if f != f or f in (float("inf"), float("-inf")) else f
+    except (TypeError, ValueError):
+        return default
+
+
+def sid(v):
+    """Normaliza ids: 3, 3.0 e '3.0' viram '3'."""
+    s = txt(v)
+    return s[:-2] if s.endswith(".0") and s[:-2].lstrip("-").isdigit() else s
+
+
+def kind_of(db_type):
+    """Tipo do banco -> código de uma letra."""
+    t = str(db_type).lower()
+    if "timestamp" in t or t == "datetime":
+        return "Z"
+    if t == "date":
+        return "D"
+    if "int" in t or "serial" in t:
+        return "B"
+    if any(k in t for k in ("double", "real", "numeric", "float", "decimal")):
+        return "F"
+    return "X" if t in {"bytea", "blob"} else ("O" if t in {"boolean", "bool"} else "T")
+
+
+def is_id(table, col):
+    return col == PK[table] or col == "id" or col.endswith("_id") or col.startswith("id_")
+
+
+class DB:
+    """Conexão, esquema e cache de tabelas, compartilhados por todos os usuários.
+
+    Cada tabela tem uma versão. Uma gravação só invalida as tabelas que mudou, e a
+    leitura busca todas as tabelas vencidas numa única ida ao banco.
+    """
+
+    def __init__(self, url):
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
+        if url.startswith("postgresql://"):
+            url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+        self.pg = url.startswith("postgresql")
+        if self.pg:
+            self.engine = create_engine(url, pool_pre_ping=True, pool_recycle=240, pool_size=5, max_overflow=5,
+                                        executemany_mode="values_plus_batch", connect_args={"connect_timeout": 15})
+        else:
+            self.engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15})
+
+            @event.listens_for(self.engine, "connect")
+            def _wal(c, _):
+                c.execute("PRAGMA journal_mode=WAL")
+        self.lock = threading.RLock()
+        self.store, self.ver = {}, {}
+        self.cols, self.pk = {}, {}
+        self.migrate()
+
+    # --- esquema ---
+    def _introspect(self, c):
+        cols = {}
+        if self.pg:
+            for t, col, typ in c.execute(text("SELECT table_name, column_name, data_type FROM information_schema.columns "
+                                              "WHERE table_schema = current_schema() ORDER BY ordinal_position")):
+                cols.setdefault(t, {})[col] = kind_of(typ)
+        else:
+            for t in SCHEMA:
+                r = c.execute(text(f'PRAGMA table_info("{t}")')).fetchall()
+                if r:
+                    cols[t] = {x[1]: kind_of(x[2]) for x in r}
+        return cols
+
+    def migrate(self):
+        """Cria o que falta. Só adiciona tabelas e colunas; nunca apaga nem renomeia."""
+        types = PG_TYPE if self.pg else LITE_TYPE
+        with self.engine.begin() as c:
+            have = self._introspect(c)
+            changed = False
+            for t, pk in PK.items():
+                if t not in have:
+                    body = [f"{pk} " + ("BIGSERIAL PRIMARY KEY" if self.pg else "INTEGER PRIMARY KEY AUTOINCREMENT")]
+                    for col, k in COLS[t].items():
+                        d = " DEFAULT CURRENT_TIMESTAMP" if col in {"created_date", "uploaded_at"} else ""
+                        d = d or (f" DEFAULT '{DEFAULTS[col]}'" if col in DEFAULTS else "")
+                        body.append(f"{col} {types[k]}{d}")
+                    c.execute(text(f"CREATE TABLE IF NOT EXISTS {t} ({', '.join(body)})"))
+                    changed = True
+                else:
+                    for col, k in COLS[t].items():
+                        if col not in have[t]:
+                            c.execute(text(f"ALTER TABLE {t} ADD COLUMN {col} {types[k]}"))
+                            changed = True
+            self.cols = self._introspect(c) if changed else have
+        for t, pk in PK.items():
+            cand = [pk, "id", *PK_ALIASES.get(t, [])]
+            self.pk[t] = next((x for x in cand if x in self.cols[t]), pk)
+
+    # --- leitura ---
+    def _shape(self, t, rows):
+        cols = self.cols[t]
+        df = pd.DataFrame(rows, columns=list(cols))
+        for c, k in cols.items():
+            s = df[c]
+            if is_id(t, c):
+                df[c] = pd.Series([sid(v) for v in s], index=df.index, dtype=object)
+            elif k in "FB":
+                df[c] = pd.to_numeric(s, errors="coerce").astype(float)
+            elif k == "O":
+                df[c] = s.map(lambda v: 1.0 if v in (True, 1, "true", "t") else 0.0).astype(float)
+            elif k in "DZ":
+                d = pd.to_datetime(s, errors="coerce", utc=True, format="ISO8601")
+                df[c] = d.dt.tz_localize(None).astype("datetime64[ns]")
+            elif k == "T":
+                df[c] = pd.Series([txt(v) for v in s], index=df.index, dtype=object)
+        for main, olds in ALIASES.get(t, {}).items():
+            for o in olds:
+                if o in df and main in df:
+                    empty = df[main].isna() | (df[main].astype(str) == "")
+                    if empty.any():
+                        df[main] = df[main].where(~empty, df[o])
+        if self.pk[t] != PK[t]:
+            df[PK[t]] = df[self.pk[t]]
+        if len(df):
+            order = pd.to_numeric(df[PK[t]], errors="coerce")
+            df = df.loc[order.sort_values(kind="stable").index].reset_index(drop=True)
         return df
 
+    def load(self, *tables):
+        """Garante as tabelas em cache e devolve {tabela: DataFrame}."""
+        t0 = time.monotonic()
+        with self.lock:
+            stale = [t for t in tables if t not in self.store or self.store[t][0] != self.ver.get(t, 0) or t0 - self.store[t][1] > CACHE_TTL]
+            if stale:
+                vers = {t: self.ver.get(t, 0) for t in stale}
+                with self.engine.connect() as c:
+                    if self.pg:
+                        q = " UNION ALL ".join(f"SELECT '{t}', COALESCE((SELECT json_agg(row_to_json(x)) FROM {t} x), '[]')::text" for t in stale)
+                        raw = {t: json.loads(j) for t, j in c.execute(text(q))}
+                    else:
+                        raw = {t: [dict(r) for r in c.execute(text(f"SELECT * FROM {t}")).mappings()] for t in stale}
+                for t in stale:
+                    self.store[t] = (vers[t], t0, self._shape(t, raw[t]))
+            return {t: self.store[t][2] for t in tables}
 
-def _secrets_read_only_default() -> bool:
-    """Optional default read-only mode via Streamlit secrets/env.
+    def bump(self, tables):
+        with self.lock:
+            for t in tables:
+                self.ver[t] = self.ver.get(t, 0) + 1
 
-    Streamlit Cloud secrets example:
+    # --- gravação ---
+    def value(self, t, col, v):
+        """Converte o valor para o tipo real da coluna."""
+        k = self.cols[t].get(col, "T")
+        if v is None or v is pd.NaT or (isinstance(v, float) and v != v):
+            return None
+        if k == "X":
+            return bytes(v)
+        if k in "DZ":
+            if isinstance(v, str) and not v.strip():
+                return None
+            d = pd.to_datetime(v, errors="coerce")
+            if pd.isna(d):
+                return None
+            if d.tzinfo is not None:
+                d = d.tz_convert("UTC").tz_localize(None)
+            d = d.to_pydatetime()
+            return d.date() if k == "D" else (d.replace(tzinfo=timezone.utc) if self.pg else d)
+        if k == "O":
+            return bool(num(v)) if not isinstance(v, bool) else v
+        if k == "B":
+            s = sid(v)
+            return int(num(s)) if s else None
+        if k == "F":
+            return num(v, None)
+        return sid(v) if is_id(t, col) else str(v)
 
-        [app]
-        read_only = true
+    def key(self, t, v):
+        return self.value(t, self.pk[t], v)
 
-    Env vars accepted:
-      - VISUALIZATION_ONLY=1
-      - READ_ONLY=1
-    """
+
+def database_url():
+    return str(setting("DATABASE_URL") or f"sqlite:///{os.getenv('SQLITE_FILE', 'brewery_database.db')}")
+
+
+@st.cache_resource(show_spinner="Connecting to the database")
+def get_db(url):
+    return DB(url)
+
+
+def db():
+    return get_db(database_url())
+
+
+def T(table):
+    """Tabela em cache. Trate como somente leitura (use .copy() ou .assign())."""
+    return db().load(table)[table]
+
+
+def need(*tables):
+    """Pré-carrega várias tabelas numa ida só ao banco."""
+    db().load(*tables)
+
+
+class Tx:
+    """Uma transação: ou tudo é gravado, ou nada é."""
+
+    def __init__(self, conn):
+        self.c, self.db, self.touched = conn, db(), set()
+        self.user = st.session_state.get("auth_user", "admin")
+
+    def _row(self, t, d):
+        cols, out = self.db.cols[t], {}
+        for k, v in d.items():
+            if k == PK[t] or k not in cols:
+                continue
+            out[k] = self.db.value(t, k, v)
+        for main, olds in ALIASES.get(t, {}).items():
+            if main in d:
+                for o in olds:
+                    if o in cols and o not in d:
+                        out[o] = self.db.value(t, o, d[main])
+        return out
+
+    def insert(self, t, d):
+        return self.insert_many(t, [d])[0]
+
+    def insert_many(self, t, rows):
+        """Insere e devolve os ids. Só o caso de uma linha devolve id com certeza."""
+        if not rows:
+            return []
+        self.touched.add(t)
+        rows = [self._row(t, r) for r in rows]
+        keys = list(dict.fromkeys(k for r in rows for k in r))
+        rows = [{k: r.get(k) for k in keys} for r in rows]
+        sql = f"INSERT INTO {t} ({', '.join(keys)}) VALUES ({', '.join(':' + k for k in keys)})"
+        if len(rows) > 1:
+            self.c.execute(text(sql), rows)
+            return []
+        if self.db.pg:
+            return [sid(self.c.execute(text(f"{sql} RETURNING {self.db.pk[t]}"), rows[0]).scalar())]
+        return [sid(self.c.execute(text(sql), rows[0]).lastrowid)]
+
+    def update(self, t, id_, d):
+        self.touched.add(t)
+        row = self._row(t, d)
+        if not row:
+            return
+        n = self.c.execute(text(f"UPDATE {t} SET {', '.join(f'{k} = :{k}' for k in row)} WHERE {self.db.pk[t]} = :pk_"),
+                           {**row, "pk_": self.db.key(t, id_)}).rowcount
+        if not n:
+            raise UserError("This record no longer exists. Someone may have deleted it. Refresh the page.")
+
+    def delete(self, t, id_):
+        self.touched.add(t)
+        self.c.execute(text(f"DELETE FROM {t} WHERE {self.db.pk[t]} = :v"), {"v": self.db.key(t, id_)})
+
+    def delete_where(self, t, col, v):
+        self.touched.add(t)
+        self.c.execute(text(f"DELETE FROM {t} WHERE {col} = :v"), {"v": self.db.value(t, col, v)})
+
+    def get(self, t, id_):
+        """Lê a linha atual do banco e a trava até o fim da transação."""
+        lock = " FOR UPDATE" if self.db.pg else ""
+        r = self.c.execute(text(f"SELECT * FROM {t} WHERE {self.db.pk[t]} = :v{lock}"), {"v": self.db.key(t, id_)}).mappings().fetchone()
+        if r is None:
+            raise UserError("This record no longer exists. Refresh the page.")
+        return dict(r)
+
+    def rows(self, sql, **p):
+        return [dict(r) for r in self.c.execute(text(sql), p).mappings()]
+
+    def rename(self, old, new, *targets):
+        """Propaga um nome novo para as tabelas que guardam o nome, não o id."""
+        if not old or old == new:
+            return
+        for target in targets:
+            t, col = target.split(".")
+            if col in self.db.cols.get(t, {}):
+                self.touched.add(t)
+                self.c.execute(text(f"UPDATE {t} SET {col} = :n WHERE {col} = :o"), {"n": new, "o": old})
+
+
+@contextmanager
+def tx():
+    if not can_write():
+        raise UserError("You are in read-only mode. Sign in as admin and turn on editing to save changes.")
+    with db().engine.begin() as c:
+        t = Tx(c)
+        yield t
+    db().bump(t.touched)
+
+
+# ---------- Login ----------
+def auth_users():
+    """Usuários dos secrets (mesmo formato de antes) ou das variáveis ADMIN_USER e ADMIN_PASSWORD(_HASH)."""
+    users = {}
     try:
-        if "app" in st.secrets and isinstance(st.secrets["app"], dict):
-            v = st.secrets["app"].get("read_only")
-            if isinstance(v, bool):
-                return v
+        users = {k: dict(v) for k, v in st.secrets["auth"]["credentials"]["usernames"].items()}
     except Exception:
         pass
-
-    env = (os.getenv("VISUALIZATION_ONLY") or os.getenv("READ_ONLY") or "").strip().lower()
-    return env in {"1", "true", "yes", "y", "on"}
-
-
-def is_visualization_mode() -> bool:
-    """Session-level visualization (read-only) mode."""
-    default = _secrets_read_only_default()
-    return bool(st.session_state.get("visualization_mode", default))
-
-
-def is_admin_role() -> bool:
-    """Whether the authenticated user *role* is admin (independent of mode)."""
-    return st.session_state.get("auth_role") == "admin"
-
-
-def can_write() -> bool:
-    """True only when the user is an admin AND not in visualization mode."""
-    return is_admin_role() and (not is_visualization_mode())
-
-
-def is_admin() -> bool:
-    """Backwards-compat: in this app, `is_admin()` means 'has write permissions'."""
-    return can_write()
-
-
-def require_admin_action():
-    """Strong guard: blocks all DB writes unless `can_write()` is True."""
-    if is_visualization_mode():
-        st.error("🔒 Visualization mode: changes are disabled in this session.")
-        # st.stop()  # disabled
-    if not is_admin_role():
-        st.error("🔒 Admin-only action.")
-        # st.stop()  # disabled
-
-def _require_auth_config():
-    if "auth" not in st.secrets:
-        st.error(
-            "Missing authentication configuration. "
-            "Add an [auth] section in Streamlit Secrets."
-        )
-        # st.stop()  # disabled
-
-def _translate_sqlite_to_postgres(ddl: str) -> str:
-    """Tradução simples do DDL do SQLite para Postgres."""
-    ddl_pg = ddl
-    ddl_pg = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", ddl_pg, flags=re.I)
-    ddl_pg = re.sub(r"REAL\b", "DOUBLE PRECISION", ddl_pg, flags=re.I)
-    ddl_pg = ddl_pg.replace("AUTOINCREMENT", "")
-    # Clear vírgulas finais antes de ')'
-    ddl_pg = re.sub(r",\s*\)", "\n)", ddl_pg)
-    return ddl_pg
-
-
-def _ensure_columns(table_name: str, columns_sql: dict[str, str]) -> None:
-    """Add missing columns to an existing table (best-effort, safe for fresh deploys).
-    columns_sql: {column_name: SQL_TYPE or 'SQL_TYPE DEFAULT ...'}
-
-    IMPORTANT:
-    - We clear the cached column list after ALTER TABLE so insert/update helpers
-      don't silently drop newly-added fields.
-    """
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-
-    existing: set[str] = set()
-    try:
-        with engine.connect() as conn:
-            if dialect in {"postgresql", "postgres"}:
-                rows = conn.execute(
-                    sql_text(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = :t"
-                    ),
-                    {"t": table_name},
-                ).fetchall()
-                existing = {r[0] for r in rows}
-            else:
-                rows = conn.execute(sql_text(f"PRAGMA table_info({table_name})")).fetchall()
-                # PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk)
-                existing = {r[1] for r in rows}
-    except Exception:
-        return
-
-    missing = [c for c in columns_sql.keys() if c not in existing]
-    if not missing:
-        return
-
-    try:
-        with engine.begin() as conn:
-            for col in missing:
-                col_def = columns_sql[col]
-                conn.execute(sql_text(f"ALTER TABLE {table_name} ADD COLUMN {col} {col_def}"))
-    finally:
-        # Clear cached column metadata so subsequent writes can see new columns
-        try:
-            _get_table_columns_cached.clear()
-        except Exception:
-            pass
-
-
-def init_database():
-    """Create tables if they don't exist (Postgres or SQLite).
-    This project is deployed on Postgres (Neon), but we keep SQLite support for local runs.
-    """
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-
-    if dialect in {"postgresql", "postgres"}:
-        ddl_blocks = [
-            """CREATE TABLE IF NOT EXISTS breweries (
-                id_brewery BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                type TEXT,
-                address TEXT,
-                city TEXT,
-                state TEXT,
-                country TEXT,
-                postal_code TEXT,
-                contact_person TEXT,
-                contact_phone TEXT,
-                contact_email TEXT,
-                default_batch_size DOUBLE PRECISION,
-                annual_capacity_hl DOUBLE PRECISION,
-                status TEXT DEFAULT 'Active',
-                license_number TEXT,
-                established_date DATE,
-                has_lab INTEGER DEFAULT 0,
-                description TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS ingredients (
-                id_ingredient BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                category TEXT,
-                supplier_id BIGINT,
-                supplier_name TEXT,
-                supplier TEXT,
-                origin TEXT,
-                unit TEXT,
-                cost_per_unit DOUBLE PRECISION,
-                quantity_in_stock DOUBLE PRECISION,
-                reorder_level DOUBLE PRECISION,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS suppliers (
-                id_supplier BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                contact_person TEXT,
-                phone TEXT,
-                email TEXT,
-                address TEXT,
-                city TEXT,
-                country TEXT,
-                website TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS recipes (
-                id_recipe BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                style TEXT,
-                abv DOUBLE PRECISION,
-                ibu DOUBLE PRECISION,
-                srm DOUBLE PRECISION,
-                batch_size DOUBLE PRECISION,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS recipe_items (
-                id_recipe_item BIGSERIAL PRIMARY KEY,
-                recipe_id TEXT,
-                ingredient_name TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                notes TEXT
-            )""",
-            """CREATE TABLE IF NOT EXISTS purchases (
-                id_purchase BIGSERIAL PRIMARY KEY,
-                ingredient_id TEXT,
-                ingredient_name TEXT,
-                supplier_id TEXT,
-                supplier_name TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                total_cost DOUBLE PRECISION,
-                purchase_date DATE,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-"""CREATE TABLE IF NOT EXISTS stock_movements (
-                id_stock_move BIGSERIAL PRIMARY KEY,
-                movement_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                ingredient_name TEXT,
-                delta_qty DOUBLE PRECISION,
-                direction TEXT,
-                unit TEXT,
-                reason TEXT,
-                source TEXT,
-                destination TEXT,
-                ref_table TEXT,
-                ref_id BIGINT,
-                batch_id BIGINT,
-                prod_event_id BIGINT,
-                order_id BIGINT,
-                order_number TEXT,
-                created_by TEXT,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            # New (2026): purchase header + line items (purchase by order, not by item)
-            """CREATE TABLE IF NOT EXISTS purchase_orders (
-                id_purchase_order BIGSERIAL PRIMARY KEY,
-                transaction_type TEXT DEFAULT 'Purchase',
-                supplier TEXT,
-                order_number TEXT,
-                date DATE,
-                freight_total DOUBLE PRECISION DEFAULT 0,
-                notes TEXT,
-                recorded_by TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS purchase_order_items (
-                id_purchase_item BIGSERIAL PRIMARY KEY,
-                purchase_order_id BIGINT,
-                ingredient TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                unit_price DOUBLE PRECISION,
-                freight_per_unit DOUBLE PRECISION,
-                effective_unit_cost DOUBLE PRECISION,
-                total_cost DOUBLE PRECISION,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_orders (
-                id_order BIGSERIAL PRIMARY KEY,
-                id_recipe TEXT,
-                brewery_id TEXT,
-                planned_volume DOUBLE PRECISION,
-                status TEXT DEFAULT 'Planned',
-                start_date DATE,
-                end_date DATE,
-                equipment TEXT,
-                batch_id TEXT,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS production_batches (
-                id_batch BIGSERIAL PRIMARY KEY,
-                batch_code TEXT,
-                recipe_id TEXT,
-                recipe_name TEXT,
-                brewery_id TEXT,
-                planned_date DATE,
-                planned_volume_l DOUBLE PRECISION,
-                brewhouse TEXT,
-                status TEXT DEFAULT 'Planned',
-                stage TEXT DEFAULT 'Production Order',
-                current_vessel TEXT,
-                volume_remaining_l DOUBLE PRECISION,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_events (
-                id_prod_event BIGSERIAL PRIMARY KEY,
-                batch_id BIGINT,
-                event_type TEXT,
-                event_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                from_vessel TEXT,
-                to_vessel TEXT,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_consumptions (
-                id_consumption BIGSERIAL PRIMARY KEY,
-                batch_id BIGINT,
-                prod_event_id BIGINT,
-                ingredient_id TEXT,
-                ingredient_name TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                unit_cost DOUBLE PRECISION,
-                total_cost DOUBLE PRECISION,
-                meta TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_keg_runs (
-                id_keg_run BIGSERIAL PRIMARY KEY,
-                batch_id BIGINT,
-                product_name TEXT,
-                keg_size_l DOUBLE PRECISION,
-                keg_count INTEGER,
-                beer_volume_l DOUBLE PRECISION,
-                packaging_item TEXT,
-                packaging_qty DOUBLE PRECISION,
-                warehouse TEXT,
-                estimated_cost DOUBLE PRECISION,
-                actual_cost DOUBLE PRECISION,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS composite_products (
-                id_composite BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                sku TEXT,
-                beer_recipe_id TEXT,
-                beer_recipe_name TEXT,
-                output_unit TEXT DEFAULT 'unit',
-                beer_liters_per_unit DOUBLE PRECISION DEFAULT 0,
-                manual_unit_price DOUBLE PRECISION,
-                price_currency TEXT DEFAULT 'NOK',
-                kegging_unit_cost DOUBLE PRECISION,
-                unit_price_source TEXT DEFAULT 'manual',
-                last_unit_price_update TIMESTAMPTZ,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS composite_product_items (
-                id_composite_item BIGSERIAL PRIMARY KEY,
-                composite_id BIGINT,
-                component_type TEXT,
-                component_name TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS composite_inventory (
-                id_composite_inventory BIGSERIAL PRIMARY KEY,
-                composite_id BIGINT,
-                composite_name TEXT,
-                warehouse TEXT,
-                quantity_units DOUBLE PRECISION,
-                movement_date TIMESTAMPTZ,
-                reason TEXT,
-                unit_cost DOUBLE PRECISION,
-                total_cost DOUBLE PRECISION,
-                currency TEXT,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-             )""",
-
-            """CREATE TABLE IF NOT EXISTS deposits (
-                id_deposit BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                address TEXT,
-                city TEXT,
-                country TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS customers (
-                id_customer BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                org_no TEXT,
-                email TEXT,
-                phone TEXT,
-                billing_address TEXT,
-                delivery_address TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS sales_orders (
-                id_sales_order BIGSERIAL PRIMARY KEY,
-                order_no TEXT,
-                order_date DATE,
-                delivery_date DATE,
-                customer_id BIGINT,
-                customer_name TEXT,
-                deposit_id BIGINT,
-                deposit_name TEXT,
-                status TEXT DEFAULT 'Draft',
-                currency TEXT DEFAULT 'NOK',
-                subtotal DOUBLE PRECISION DEFAULT 0,
-                total DOUBLE PRECISION DEFAULT 0,
-                confirmed_date DATE,
-                fulfilled_date DATE,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS sales_order_items (
-                id_sales_order_item BIGSERIAL PRIMARY KEY,
-                sales_order_id BIGINT,
-                product_id BIGINT,
-                product_name TEXT,
-                quantity DOUBLE PRECISION,
-                unit TEXT,
-                unit_price DOUBLE PRECISION,
-                line_total DOUBLE PRECISION,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS calendar_events (
-                id_event BIGSERIAL PRIMARY KEY,
-                title TEXT NOT NULL,
-                event_type TEXT,
-                start_date DATE,
-                end_date DATE,
-                equipment TEXT,
-                batch_id TEXT,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS equipment (
-                id_equipment BIGSERIAL PRIMARY KEY,
-                brewery_id TEXT,
-                name TEXT NOT NULL,
-                type TEXT,
-                capacity_liters DOUBLE PRECISION,
-                unit TEXT,
-                manufacturer TEXT,
-                model TEXT,
-                serial_number TEXT,
-                material TEXT,
-                status TEXT DEFAULT 'Active',
-                install_date DATE,
-                next_maintenance DATE,
-                cleaning_frequency TEXT,
-                cleaning_due DATE,
-                pressure_rating DOUBLE PRECISION,
-                has_jacket INTEGER DEFAULT 0,
-                has_sight_glass INTEGER DEFAULT 0,
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS team_members (
-                id_member BIGSERIAL PRIMARY KEY,
-                name TEXT NOT NULL,
-                role TEXT,
-                email TEXT,
-                phone TEXT,
-                status TEXT DEFAULT 'Active',
-                notes TEXT,
-                created_date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS admin_backups (
-                id_backup BIGSERIAL PRIMARY KEY,
-                filename TEXT NOT NULL,
-                uploaded_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                uploaded_by TEXT,
-                note TEXT,
-                content BYTEA NOT NULL
-            )""",
-        ]
-    else:
-        ddl_blocks = [
-            """CREATE TABLE IF NOT EXISTS breweries (
-                id_brewery INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                type TEXT,
-                address TEXT,
-                city TEXT,
-                state TEXT,
-                country TEXT,
-                postal_code TEXT,
-                contact_person TEXT,
-                contact_phone TEXT,
-                contact_email TEXT,
-                default_batch_size REAL,
-                annual_capacity_hl REAL,
-                status TEXT DEFAULT 'Active',
-                license_number TEXT,
-                established_date DATE,
-                has_lab INTEGER DEFAULT 0,
-                description TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS ingredients (
-                id_ingredient INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                category TEXT,
-                supplier_id INTEGER,
-                supplier_name TEXT,
-                supplier TEXT,
-                origin TEXT,
-                unit TEXT,
-                cost_per_unit REAL,
-                quantity_in_stock REAL,
-                reorder_level REAL,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS suppliers (
-                id_supplier INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                contact_person TEXT,
-                phone TEXT,
-                email TEXT,
-                address TEXT,
-                city TEXT,
-                country TEXT,
-                website TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS recipes (
-                id_recipe INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                style TEXT,
-                abv REAL,
-                ibu REAL,
-                srm REAL,
-                batch_size REAL,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS recipe_items (
-                id_recipe_item INTEGER PRIMARY KEY AUTOINCREMENT,
-                recipe_id TEXT,
-                ingredient_name TEXT,
-                quantity REAL,
-                unit TEXT,
-                notes TEXT
-            )""",
-            """CREATE TABLE IF NOT EXISTS purchases (
-                id_purchase INTEGER PRIMARY KEY AUTOINCREMENT,
-                ingredient_id TEXT,
-                ingredient_name TEXT,
-                supplier_id TEXT,
-                supplier_name TEXT,
-                quantity REAL,
-                unit TEXT,
-                total_cost REAL,
-                purchase_date DATE,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-"""CREATE TABLE IF NOT EXISTS stock_movements (
-                id_stock_move INTEGER PRIMARY KEY AUTOINCREMENT,
-                movement_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                ingredient_name TEXT,
-                delta_qty REAL,
-                direction TEXT,
-                unit TEXT,
-                reason TEXT,
-                source TEXT,
-                destination TEXT,
-                ref_table TEXT,
-                ref_id INTEGER,
-                batch_id INTEGER,
-                prod_event_id INTEGER,
-                order_id INTEGER,
-                order_number TEXT,
-                created_by TEXT,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            # New (2026): purchase header + line items (purchase by order, not by item)
-            """CREATE TABLE IF NOT EXISTS purchase_orders (
-                id_purchase_order INTEGER PRIMARY KEY AUTOINCREMENT,
-                transaction_type TEXT DEFAULT 'Purchase',
-                supplier TEXT,
-                order_number TEXT,
-                date DATE,
-                freight_total REAL DEFAULT 0,
-                notes TEXT,
-                recorded_by TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS purchase_order_items (
-                id_purchase_item INTEGER PRIMARY KEY AUTOINCREMENT,
-                purchase_order_id INTEGER,
-                ingredient TEXT,
-                quantity REAL,
-                unit TEXT,
-                unit_price REAL,
-                freight_per_unit REAL,
-                effective_unit_cost REAL,
-                total_cost REAL,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_orders (
-                id_order INTEGER PRIMARY KEY AUTOINCREMENT,
-                id_recipe TEXT,
-                brewery_id TEXT,
-                planned_volume REAL,
-                status TEXT DEFAULT 'Planned',
-                start_date DATE,
-                end_date DATE,
-                equipment TEXT,
-                batch_id TEXT,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS production_batches (
-                id_batch INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_code TEXT,
-                recipe_id TEXT,
-                recipe_name TEXT,
-                brewery_id TEXT,
-                planned_date DATE,
-                planned_volume_l REAL,
-                brewhouse TEXT,
-                status TEXT DEFAULT 'Planned',
-                stage TEXT DEFAULT 'Production Order',
-                current_vessel TEXT,
-                volume_remaining_l REAL,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_events (
-                id_prod_event INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_id INTEGER,
-                event_type TEXT,
-                event_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                from_vessel TEXT,
-                to_vessel TEXT,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_consumptions (
-                id_consumption INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_id INTEGER,
-                prod_event_id INTEGER,
-                ingredient_id TEXT,
-                ingredient_name TEXT,
-                quantity REAL,
-                unit TEXT,
-                unit_cost REAL,
-                total_cost REAL,
-                meta TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS production_keg_runs (
-                id_keg_run INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_id INTEGER,
-                product_name TEXT,
-                keg_size_l REAL,
-                keg_count INTEGER,
-                beer_volume_l REAL,
-                packaging_item TEXT,
-                packaging_qty REAL,
-                warehouse TEXT,
-                estimated_cost REAL,
-                actual_cost REAL,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-             )""",
-
-            """CREATE TABLE IF NOT EXISTS composite_products (
-                id_composite INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                sku TEXT,
-                recipe_id TEXT,
-                recipe_name TEXT,
-                output_unit TEXT DEFAULT 'unit',
-                beer_liters_per_unit REAL DEFAULT 0,
-                manual_unit_price REAL,
-                price_currency TEXT DEFAULT 'NOK',
-                kegging_unit_cost REAL,
-                unit_price_source TEXT DEFAULT 'manual',
-                last_unit_price_update TIMESTAMP,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS composite_product_items (
-                id_composite_item INTEGER PRIMARY KEY AUTOINCREMENT,
-                composite_id INTEGER,
-                component_type TEXT,
-                component_name TEXT,
-                quantity REAL,
-                unit TEXT,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS composite_inventory (
-                id_composite_inventory INTEGER PRIMARY KEY AUTOINCREMENT,
-                composite_id INTEGER,
-                composite_name TEXT,
-                warehouse TEXT,
-                quantity_units REAL,
-                movement_date TIMESTAMP,
-                reason TEXT,
-                unit_cost REAL,
-                total_cost REAL,
-                currency TEXT,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS deposits (
-                id_deposit INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                address TEXT,
-                city TEXT,
-                country TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS customers (
-                id_customer INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                org_no TEXT,
-                email TEXT,
-                phone TEXT,
-                billing_address TEXT,
-                delivery_address TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'Active',
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS sales_orders (
-                id_sales_order INTEGER PRIMARY KEY AUTOINCREMENT,
-                order_no TEXT,
-                order_date DATE,
-                delivery_date DATE,
-                customer_id INTEGER,
-                customer_name TEXT,
-                deposit_id INTEGER,
-                deposit_name TEXT,
-                status TEXT DEFAULT 'Draft',
-                currency TEXT DEFAULT 'NOK',
-                subtotal REAL DEFAULT 0,
-                total REAL DEFAULT 0,
-                confirmed_date DATE,
-                fulfilled_date DATE,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS sales_order_items (
-                id_sales_order_item INTEGER PRIMARY KEY AUTOINCREMENT,
-                sales_order_id INTEGER,
-                product_id INTEGER,
-                product_name TEXT,
-                quantity REAL,
-                unit TEXT,
-                unit_price REAL,
-                line_total REAL,
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-
-            """CREATE TABLE IF NOT EXISTS calendar_events (
-                id_event INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                event_type TEXT,
-                start_date DATE,
-                end_date DATE,
-                equipment TEXT,
-                batch_id TEXT,
-                notes TEXT,
-                created_by TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS equipment (
-                id_equipment INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                type TEXT,
-                capacity REAL,
-                unit TEXT,
-                status TEXT DEFAULT 'Active',
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-            """CREATE TABLE IF NOT EXISTS team_members (
-                id_member INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                role TEXT,
-                email TEXT,
-                phone TEXT,
-                status TEXT DEFAULT 'Active',
-                notes TEXT,
-                created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )""",
-        ]
-
-    with engine.begin() as conn:
-        for ddl in ddl_blocks:
-            conn.execute(sql_text(ddl))
-
-    # Auto-sync schema with UI (adds missing columns safely)
-    _ensure_columns(
-        "breweries",
-        {
-            "type": "TEXT",
-            "address": "TEXT",
-            "city": "TEXT",
-            "state": "TEXT",
-            "country": "TEXT",
-            "postal_code": "TEXT",
-            "contact_person": "TEXT",
-            "contact_phone": "TEXT",
-            "contact_email": "TEXT",
-            "default_batch_size": "DOUBLE PRECISION",
-            "annual_capacity_hl": "DOUBLE PRECISION",
-            "status": "TEXT",
-            "license_number": "TEXT",
-            "established_date": "DATE",
-            "has_lab": "INTEGER DEFAULT 0",
-            "description": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "ingredients",
-        {
-            # Newer UI fields (keep legacy columns too)
-            "manufacturer": "TEXT",
-            "category": "TEXT",
-            "supplier": "TEXT",
-            "supplier_id": "BIGINT",
-            "supplier_name": "TEXT",
-            "origin": "TEXT",
-            "unit": "TEXT",
-            "stock": "DOUBLE PRECISION DEFAULT 0",
-            "unit_cost": "DOUBLE PRECISION DEFAULT 0",
-            "use_manual_cost": "INTEGER DEFAULT 0",
-            "unit_cost_manual": "DOUBLE PRECISION",
-            "manual_cost_notes": "TEXT",
-            "manual_cost_updated": "TIMESTAMPTZ",
-            "low_stock_threshold": "DOUBLE PRECISION DEFAULT 0",
-            "alpha_acid": "DOUBLE PRECISION DEFAULT 0",
-            "lot_number": "TEXT",
-            "expiry_date": "DATE",
-            "last_updated": "TIMESTAMPTZ",
-            "cost_per_unit": "DOUBLE PRECISION",
-            "quantity_in_stock": "DOUBLE PRECISION",
-            "reorder_level": "DOUBLE PRECISION",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-
-    # Purchase-by-order tables
-    _ensure_columns(
-        "purchase_orders",
-        {
-            "transaction_type": "TEXT",
-            "supplier": "TEXT",
-            "order_number": "TEXT",
-            "date": "DATE",
-            "freight_total": "DOUBLE PRECISION DEFAULT 0",
-            "notes": "TEXT",
-            "recorded_by": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "purchase_order_items",
-        {
-            "purchase_order_id": "BIGINT",
-            "ingredient": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "unit_price": "DOUBLE PRECISION",
-            "freight_per_unit": "DOUBLE PRECISION",
-            "effective_unit_cost": "DOUBLE PRECISION",
-            "total_cost": "DOUBLE PRECISION",
-        },
-    )
-
-    _ensure_columns(
-        "suppliers",
-        {
-            "contact_person": "TEXT",
-            "phone": "TEXT",
-            "email": "TEXT",
-            "address": "TEXT",
-            "city": "TEXT",
-            "country": "TEXT",
-            "website": "TEXT",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "recipes",
-        {
-            # Keep legacy keys + new brew-recipe stats
-            "name": "TEXT",
-            "recipe_name": "TEXT",
-            "style": "TEXT",
-            "beer_style": "TEXT",
-            "description": "TEXT",
-            "notes": "TEXT",
-            "brewery_id": "TEXT",
-            "id_brewery": "TEXT",
-            "target_brewery_id": "TEXT",
-            "brewery_name": "TEXT",
-            "target_brewery_name": "TEXT",
-            "batch_size": "DOUBLE PRECISION",
-            "batch_volume": "DOUBLE PRECISION",
-            "abv": "DOUBLE PRECISION",
-            "ibu": "DOUBLE PRECISION",
-            "ibus": "DOUBLE PRECISION",
-            "srm": "DOUBLE PRECISION",
-            "ebc": "DOUBLE PRECISION",
-            "color_ebc": "DOUBLE PRECISION",
-            "efficiency": "DOUBLE PRECISION",
-            "brewhouse_efficiency": "DOUBLE PRECISION",
-            "brew_efficiency": "DOUBLE PRECISION",
-            "bh_efficiency": "DOUBLE PRECISION",
-            "efficiency_pct": "DOUBLE PRECISION",
-            "efficiency_percent": "DOUBLE PRECISION",
-            "og": "DOUBLE PRECISION",
-            "target_og": "DOUBLE PRECISION",
-            "og_target": "DOUBLE PRECISION",
-            "original_gravity": "DOUBLE PRECISION",
-            "fg": "DOUBLE PRECISION",
-            "target_fg": "DOUBLE PRECISION",
-            "fg_target": "DOUBLE PRECISION",
-            "final_gravity": "DOUBLE PRECISION",
-            "created_date": "TIMESTAMPTZ",
-        },
-    )
-
-    _ensure_columns(
-        "recipe_items",
-        {
-            "recipe_id": "TEXT",
-            "ingredient_name": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "notes": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "purchases",
-        {
-            "ingredient_id": "TEXT",
-            "ingredient_name": "TEXT",
-            "supplier_id": "TEXT",
-            "supplier_name": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "total_cost": "DOUBLE PRECISION",
-            "purchase_date": "DATE",
-            "notes": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "production_orders",
-        {
-            "id_recipe": "TEXT",
-            "brewery_id": "TEXT",
-            "planned_volume": "DOUBLE PRECISION",
-            "status": "TEXT",
-            "start_date": "DATE",
-            "end_date": "DATE",
-            "equipment": "TEXT",
-            "batch_id": "TEXT",
-            "notes": "TEXT",
-        },
-    )
-
-
-    _ensure_columns(
-        "production_batches",
-        {
-            "batch_code": "TEXT",
-            "recipe_id": "TEXT",
-            "recipe_name": "TEXT",
-            "brewery_id": "TEXT",
-            "planned_date": "DATE",
-            "planned_volume_l": "DOUBLE PRECISION",
-            "brewhouse": "TEXT",
-            "status": "TEXT",
-            "stage": "TEXT",
-            "current_vessel": "TEXT",
-            "volume_remaining_l": "DOUBLE PRECISION",
-            "notes": "TEXT",
-            "created_by": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "production_events",
-        {
-            "batch_id": "BIGINT",
-            "event_type": "TEXT",
-            "event_date": "TIMESTAMPTZ",
-            "from_vessel": "TEXT",
-            "to_vessel": "TEXT",
-            "notes": "TEXT",
-            "created_by": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "production_consumptions",
-        {
-            "batch_id": "BIGINT",
-            "prod_event_id": "BIGINT",
-            "ingredient_id": "TEXT",
-            "ingredient_name": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "unit_cost": "DOUBLE PRECISION",
-            "total_cost": "DOUBLE PRECISION",
-            "meta": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "production_keg_runs",
-        {
-            "batch_id": "BIGINT",
-            "product_name": "TEXT",
-            "keg_size_l": "DOUBLE PRECISION",
-            "keg_count": "INTEGER",
-            "beer_volume_l": "DOUBLE PRECISION",
-            "packaging_item": "TEXT",
-            "packaging_qty": "DOUBLE PRECISION",
-            "warehouse": "TEXT",
-            "estimated_cost": "DOUBLE PRECISION",
-            "actual_cost": "DOUBLE PRECISION",
-            "notes": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "calendar_events",
-        {
-            "event_type": "TEXT",
-            "start_date": "DATE",
-            "end_date": "DATE",
-            "equipment": "TEXT",
-            "batch_id": "TEXT",
-            "notes": "TEXT",
-            "created_by": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "equipment",
-        {
-            "brewery_id": "TEXT",
-            "type": "TEXT",
-            "capacity_liters": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "manufacturer": "TEXT",
-            "model": "TEXT",
-            "serial_number": "TEXT",
-            "material": "TEXT",
-            "status": "TEXT",
-            "install_date": "DATE",
-            "next_maintenance": "DATE",
-            "cleaning_frequency": "TEXT",
-            "cleaning_due": "DATE",
-            "pressure_rating": "DOUBLE PRECISION",
-            "has_jacket": "INTEGER DEFAULT 0",
-            "has_sight_glass": "INTEGER DEFAULT 0",
-            "notes": "TEXT",
-        },
-    )
-
-    _ensure_columns(
-        "team_members",
-        {
-            "role": "TEXT",
-            "email": "TEXT",
-            "phone": "TEXT",
-            "status": "TEXT",
-            "notes": "TEXT",
-        },
-    )
-
-    # Suppliers: keep schema compatible across older deploys
-    _ensure_columns(
-        "suppliers",
-        {
-            "name": "TEXT",
-            "contact_person": "TEXT",
-            "phone": "TEXT",
-            "email": "TEXT",
-            "address": "TEXT",
-            "city": "TEXT",
-            "country": "TEXT",
-            "website": "TEXT",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-
-
-
-
-    # --- Composite products (finished goods) ---
-    _ensure_columns(
-        "composite_products",
-        {
-            "name": "TEXT",
-            "recipe_id": "TEXT",
-            "recipe_name": "TEXT",
-            "output_unit": "TEXT",
-            "manual_unit_price": "DOUBLE PRECISION",
-            "price_currency": "TEXT DEFAULT 'NOK'",
-            "kegging_unit_cost": "DOUBLE PRECISION",
-            "unit_price_source": "TEXT DEFAULT 'manual'",
-            "last_unit_price_update": "TIMESTAMPTZ",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "composite_product_items",
-        {
-            "composite_id": "BIGINT",
-            "component_type": "TEXT",
-            "component_name": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "composite_inventory",
-        {
-            "composite_id": "BIGINT",
-            "composite_name": "TEXT",
-            "warehouse": "TEXT",
-            "quantity_units": "DOUBLE PRECISION",
-            # Finished goods ledger extras (opening balance / adjustments / valuation)
-            "movement_date": "TIMESTAMPTZ",
-            "reason": "TEXT",
-            "unit_cost": "DOUBLE PRECISION",
-            "total_cost": "DOUBLE PRECISION",
-            "currency": "TEXT",
-            "notes": "TEXT",
-        },
-    )
-
-
-
-    # --- Sales / Orders ---
-    _ensure_columns(
-        "deposits",
-        {
-            "name": "TEXT",
-            "address": "TEXT",
-            "city": "TEXT",
-            "country": "TEXT",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "customers",
-        {
-            "name": "TEXT",
-            "org_no": "TEXT",
-            "email": "TEXT",
-            "phone": "TEXT",
-            "billing_address": "TEXT",
-            "delivery_address": "TEXT",
-            "notes": "TEXT",
-            "status": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "sales_orders",
-        {
-            "order_no": "TEXT",
-            "order_date": "DATE",
-            "delivery_date": "DATE",
-            "customer_id": "BIGINT",
-            "customer_name": "TEXT",
-            "deposit_id": "BIGINT",
-            "deposit_name": "TEXT",
-            "status": "TEXT",
-            "currency": "TEXT",
-            "subtotal": "DOUBLE PRECISION DEFAULT 0",
-            "total": "DOUBLE PRECISION DEFAULT 0",
-            "confirmed_date": "DATE",
-            "fulfilled_date": "DATE",
-            "notes": "TEXT",
-            "created_by": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "sales_order_items",
-        {
-            "sales_order_id": "BIGINT",
-            "product_id": "BIGINT",
-            "product_name": "TEXT",
-            "quantity": "DOUBLE PRECISION",
-            "unit": "TEXT",
-            "unit_price": "DOUBLE PRECISION",
-            "line_total": "DOUBLE PRECISION",
-            "notes": "TEXT",
-        },
-    )
-    # --- Production extensions ---
-    _ensure_columns(
-        "production_batches",
-        {
-            "og": "DOUBLE PRECISION",
-            "efficiency": "DOUBLE PRECISION",
-            "brewed_volume_l": "DOUBLE PRECISION",
-            "loss_l": "DOUBLE PRECISION DEFAULT 0",
-            "finished_date": "DATE",
-            # cancellation tracking (admin action: Cancel Order)
-            "cancelled_reason": "TEXT",
-            "cancelled_by": "TEXT",
-            "cancelled_at": "TIMESTAMPTZ",
-        },
-    )
-    _ensure_columns(
-        "production_events",
-        {
-            "meta": "TEXT",
-        },
-    )
-    _ensure_columns(
-        "production_keg_runs",
-        {
-            "composite_id": "BIGINT",
-            "composite_name": "TEXT",
-            "units_produced": "DOUBLE PRECISION",
-            "output_unit": "TEXT",
-        },
-    )
-def query_to_df(query: str, params: dict | None = None) -> pd.DataFrame:
-    """Executa SELECT e retorna DateFrame."""
-    engine = get_engine()
-    with engine.connect() as conn:
-        return pd.read_sql_query(sql_text(query), conn, params=params or {})
-
-def execute_query(query: str, params: dict | None = None):
-    """Executa INSERT/UPDATE/DELETE (admin only)."""
-    require_admin_action()
-    engine = get_engine()
-    with engine.begin() as conn:
-        result = conn.execute(sql_text(query), params or {})
-    # cache-bust for reads
-    bump_db_version()
-    return result.rowcount
-
-
-
-def get_table_data(table_name: str) -> pd.DataFrame:
-    return query_to_df(f"SELECT * FROM {table_name}")
-
-
-def _singularize_table_name(table_name: str) -> str:
-    """Best-effort singularization for common English plurals (for PK naming)."""
-    name = table_name.strip().lower()
-    if name.endswith("ies") and len(name) > 3:
-        return name[:-3] + "y"   # breweries -> brewery
-    if name.endswith("ses") and len(name) > 3:
-        return name[:-2]         # classes -> class (rough)
-    if name.endswith("s") and len(name) > 1:
-        return name[:-1]         # suppliers -> supplier
-    return name
-
-def insert_data(table_name: str, data_dict: dict):
-    """Insert a row into a table.
-    - Filters out keys that are not real columns (prevents 'undefined column' errors).
-    - For Postgres, uses RETURNING to get the inserted PK when possible.
-    """
-    require_admin_action()
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-    # Fetch actual columns (cached)
-    try:
-        actual_cols = get_table_columns_cached(table_name)
-    except Exception:
-        actual_cols = list(data_dict.keys())
-
-    cols_set = set(actual_cols)
-    # Keep only keys that exist as columns
-    filtered = {k: _to_python_scalar(v) for k, v in data_dict.items() if k in cols_set}
-
-    if not filtered:
-        raise ValueError(f"No valid columns to insert into '{table_name}'. Check schema vs UI fields.")
-
-    # Determine PK column for RETURNING / sequence-fixups
-    singular = _singularize_table_name(table_name)
-    pk_candidates = ["id", f"id_{singular}"]
-    pk_col = pk_candidates[0]
-    for cand in pk_candidates:
-        if cand in set(actual_cols):
-            pk_col = cand
-            break
-
-
-    # Fallback: many tables use custom PK names like id_prod_event, id_ingredient, etc.
-    if pk_col not in set(actual_cols):
-        try:
-            id_like = [c for c in actual_cols if str(c).lower().startswith("id_")]
-            if id_like:
-                sing = str(singular).lower()
-                best = [c for c in id_like if sing and sing in str(c).lower()]
-                pk_col = best[0] if best else id_like[0]
-        except Exception:
-            pass
-
-    # IMPORTANT: when inserting via the app UI, we should never send explicit IDs.
-    # If an ID slips in (e.g., from an imported sheet/UI state), it can cause PK collisions.
-    for _k in list(filtered.keys()):
-        k = str(_k)
-        if k == "id" or k.startswith("id_"):
-            filtered.pop(_k, None)
-
-    if not filtered:
-        raise ValueError(f"No valid non-empty columns to insert into '{table_name}'.")
-
-    cols = ", ".join(filtered.keys())
-    placeholders = ", ".join([f":{k}" for k in filtered.keys()])
-
-    def _reset_pk_sequence_once(conn, tname: str, id_col: str) -> bool:
-        """Align Postgres sequence for a PK column to MAX(id_col). Returns True if it did something."""
-        try:
-            seq = conn.execute(
-                sql_text("SELECT pg_get_serial_sequence(:t, :c)"),
-                {"t": tname, "c": id_col},
-            ).scalar()
-            if not seq:
-                return False
-            conn.execute(
-                sql_text(
-                    f'SELECT setval(:seq, COALESCE((SELECT MAX("{id_col}") FROM "{tname}"), 1), true)'
-                ),
-                {"seq": seq},
-            )
-            return True
-        except Exception:
-            return False
-    if dialect in {"postgresql", "postgres"}:
-        sql = f"INSERT INTO {table_name} ({cols}) VALUES ({placeholders}) RETURNING {pk_col}"
-        try:
-            with engine.begin() as conn:
-                res = conn.execute(sql_text(sql), filtered)
-                row = res.fetchone()
-                bump_db_version()
-                return row[0] if row else None
-        except Exception as e:
-            # retry without RETURNING (some schemas/PKs may differ)
-            sql2 = f"INSERT INTO {table_name} ({cols}) VALUES ({placeholders})"
-            try:
-                with engine.begin() as conn:
-                    conn.execute(sql_text(sql2), filtered)
-                    bump_db_version()
-                return None
-            except Exception as e2:
-                # Friendly, safe error message for admins (Streamlit redacts the original)
-                try:
-                    import sqlalchemy
-                    from sqlalchemy import exc as sa_exc
-                    orig = getattr(e2, "orig", None)
-                    if orig is not None:
-                        msg = str(orig)
-                        # Auto-fix missing column if Postgres says UndefinedColumn (SQLSTATE 42703)
-                        pgcode = getattr(orig, "pgcode", None)
-                        # Auto-fix sequence drift if we hit duplicate PK (SQLSTATE 23505)
-                        if pgcode == "23505" and "_pkey" in msg:
-                            try:
-                                with engine.begin() as conn:
-                                    did = False
-                                    if pk_col in cols_set:
-                                        did = _reset_pk_sequence_once(conn, table_name, pk_col) or did
-                                    if "id" in cols_set and pk_col != "id":
-                                        did = _reset_pk_sequence_once(conn, table_name, "id") or did
-                                if did:
-                                    # retry once after fixing sequence
-                                    with engine.begin() as conn:
-                                        conn.execute(sql_text(sql2), filtered)
-                                        bump_db_version()
-                                    return None
-                            except Exception:
-                                pass
-                        if pgcode == "42703":
-                            mcol = re.search(r'column "([^"]+)"', msg)
-                            if mcol:
-                                missing_col = mcol.group(1)
-                                _ensure_columns(table_name, {missing_col: "TEXT"})
-                                # retry once
-                                with engine.begin() as conn:
-                                    conn.execute(sql_text(sql2), filtered)
-                                return None
-                        st.error(f"Database error: {type(orig).__name__}: {msg}")
-                    else:
-                        st.error(f"Database error: {type(e2).__name__}: {e2}")
-                except Exception:
-                    # If anything goes wrong while showing the message, just re-raise
-                    pass
-                raise
-    else:
-        sql = f"INSERT INTO {table_name} ({cols}) VALUES ({placeholders})"
-        with engine.begin() as conn:
-            res = conn.execute(sql_text(sql), filtered)
-            # SQLite may provide lastrowid
-            try:
-                rid = res.lastrowid
-            except Exception:
-                rid = None
-            bump_db_version()
-            return rid
-
-def update_data(table_name: str, data_dict: dict, where_clause: str, where_params: dict):
-    """Update rows (admin only). Filters unknown columns and coerces numpy/pandas scalars."""
-    require_admin_action()
-    data_dict = data_dict or {}
-    where_params = where_params or {}
-
-    engine = get_engine()
-    # Fetch actual columns (cached) to avoid "UndefinedColumn" errors
-    dialect = engine.dialect.name.lower()
-    actual_cols = get_table_columns_cached(table_name, dialect) or list(data_dict.keys())
-    cols_set = set(actual_cols)
-
-    # Keep only columns that exist (but be resilient to stale cache after schema changes)
-    filtered_updates = {k: _to_python_scalar(v) for k, v in data_dict.items() if k in cols_set}
-
-    # If cache is stale (common on Streamlit Cloud across deploys), refresh once
-    if data_dict and (not filtered_updates or len(filtered_updates) < len(data_dict)):
-        try:
-            get_table_columns_cached.clear()
-        except Exception:
-            try:
-                _get_table_columns_cached.clear()
-            except Exception:
-                pass
-        actual_cols = get_table_columns_cached(table_name, dialect) or list(data_dict.keys())
-        cols_set = set(actual_cols)
-        filtered_updates = {k: _to_python_scalar(v) for k, v in data_dict.items() if k in cols_set}
-
-    if not filtered_updates:
-        return 0
-
-    set_clause = ", ".join([f"{k} = :set_{k}" for k in filtered_updates.keys()])
-    params = {f"set_{k}": v for k, v in filtered_updates.items()}
-    params.update({k: _to_python_scalar(v) for k, v in where_params.items()})
-
-    sql = f"UPDATE {table_name} SET {set_clause} WHERE {where_clause}"
-
-    try:
-        with engine.begin() as conn:
-            res = conn.execute(sql_text(sql), params)
-            bump_db_version()
-        return res.rowcount
-    except Exception as e:
-        # If Postgres says a column doesn't exist, auto-add it as TEXT and retry once.
-        orig = getattr(e, "orig", None)
-        msg = str(orig) if orig is not None else str(e)
-        pgcode = getattr(orig, "pgcode", None) if orig is not None else None
-        if pgcode == "42703":  # UndefinedColumn
-            mcol = re.search(r'column "([^"]+)"', msg)
-            if mcol:
-                missing_col = mcol.group(1)
-                _ensure_columns(table_name, {missing_col: "TEXT"})
-                with engine.begin() as conn:
-                    res = conn.execute(sql_text(sql), params)
-                    bump_db_version()
-            return res.rowcount
-
-        # Show a safe error message (Streamlit otherwise redacts)
-        st.error(f"Database error: {type(orig).__name__ if orig is not None else type(e).__name__}: {msg}")
-        raise
-
-def delete_data(table_name: str, where_clause: str, where_params: dict):
-    """Deleta dados (admin only)."""
-    require_admin_action()
-    sql = f"DELETE FROM {table_name} WHERE {where_clause}"
-    engine = get_engine()
-    with engine.begin() as conn:
-        res = conn.execute(sql_text(sql), where_params or {})
-    bump_db_version()
-    return res.rowcount
-
-def _get_all_data_uncached() -> dict[str, pd.DataFrame]:
-    """Loads all tables from DB (no cache)."""
-    table_names = [
-        'ingredients',
-        'stock_movements',
-        # legacy (kept for backwards compatibility)
-        'purchases',
-        # purchase-by-order (preferred)
-        'purchase_orders', 'purchase_order_items',
-        'suppliers', 'recipes', 'recipe_items',
-        'breweries', 'equipment',
-        # production (new pipeline)
-        'production_batches', 'production_events', 'production_consumptions', 'production_keg_runs',
-        # finished goods
-        'composite_products', 'composite_product_items', 'composite_inventory',
-        # sales / orders
-        'deposits', 'customers', 'sales_orders', 'sales_order_items',
-        # legacy
-        'production_orders', 'calendar_events', 'team_members'
-    ]
-    data: dict[str, pd.DataFrame] = {}
-    for table in table_names:
-        data[table] = get_table_data(table)
-    return data
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _get_all_data_cached(db_version: int) -> dict[str, pd.DataFrame]:
-    # db_version is only used to bust cache when writes happen
-    return _get_all_data_uncached()
-
-def get_all_data() -> dict[str, pd.DataFrame]:
-    """Cached all-tables snapshot.
-
-    This keeps the UI snappy when switching tabs / selectboxes, while still updating
-    quickly after writes (we bump db_version on every successful write).
-    """
-    return _get_all_data_cached(_get_db_version())
-
-# -----------------------------
-# FUNÇÕES DE MIGRAÇÃO E BACKUP
-# -----------------------------
-def migrate_excel_to_sqlite(excel_file):
-    """Migra dados do Excel para o banco (admin only).
-    Observação: isso é opcional — os usuários NÃO precisam fazer upload para ver dados.
-    """
-    require_admin_action()
-    try:
-        xls = pd.ExcelFile(excel_file)
-
-        sheet_table_map = {
-            "Ingredients": "ingredients",
-            "Purchases": "purchases",
-            "Suppliers": "suppliers",
-            "Recipes": "recipes",
-            "Recipe Items": "recipe_items",
-            "Breweries": "breweries",
-            "Equipment": "equipment",
-            "Production": "production_orders",
-            "Calendar Events": "calendar_events",
-            "Team Members": "team_members"
-        }
-
-        engine = get_engine()
-
-        for sheet_name, table_name in sheet_table_map.items():
-            if sheet_name not in xls.sheet_names:
-                continue
-
-            df = pd.read_excel(xls, sheet_name=sheet_name)
-            if df.empty:
-                continue
-
-            # Converter possíveis datas
-            for col in df.columns:
-                if "date" in str(col).lower():
-                    df[col] = pd.to_datetime(df[col], errors="coerce")
-
-            # Clear tabela existente e inserir dados
-            with engine.begin() as conn:
-                conn.execute(sql_text(f"DELETE FROM {table_name}"))
-            # to_sql funciona com SQLAlchemy (Postgres/SQLite)
-            df.to_sql(table_name, engine, if_exists="append", index=False)
-
-        return True
-    except Exception as e:
-        st.error(f"Migration error: {e}")
-        return False
-
-def _excel_safe_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Return a copy of df that is safe to write to Excel.
-
-    - Excel does not support timezone-aware datetimes
-    - Some object columns (dict/list/etc.) need to be stringified
-    """
-    df = df.copy()
-
-    # 1) Timezone-aware datetimes -> timezone-naive (Excel limitation)
-    for col in df.columns:
-        s = df[col]
-        if pd.api.types.is_datetime64tz_dtype(s):
-            # Convert to naive (drops timezone); keeps absolute time
-            df[col] = s.dt.tz_convert(None)
-        elif s.dtype == "object":
-            # Handle cases where tz-aware datetimes are stored as objects
-            try:
-                dt = pd.to_datetime(s, errors="raise")
-                if pd.api.types.is_datetime64tz_dtype(dt):
-                    df[col] = dt.dt.tz_convert(None)
-            except Exception:
-                pass
-
-    # 2) Non-scalar objects -> string (avoids writer errors)
-    for col in df.columns:
-        if df[col].dtype == "object":
-            df[col] = df[col].apply(
-                lambda x: str(x) if isinstance(x, (dict, list, set, tuple)) else x
-            )
-
-    return df
-
-
-def export_to_excel():
-    """Exporta todos os dados para Excel"""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        data = get_all_data()
-        for table_name, df in data.items():
-            if df is None or df.empty:
-                continue
-
-            # Excel sheet name limit is 31 chars
-            safe_sheet_name = str(table_name)[:31]
-
-            try:
-                safe_df = _excel_safe_df(df)
-                safe_df.to_excel(writer, sheet_name=safe_sheet_name, index=False)
-            except Exception as e:
-                # Make it easy to see which table caused the export to fail
-                raise ValueError(f"Erro ao exportar a tabela '{table_name}': {e}") from e
-
-    output.seek(0)
-    return output
-
-
-# -----------------------------
-# BACKUP UPLOAD / RESTORE (ADMIN)
-# -----------------------------
-def _read_excel_backup_bytes(xlsx_bytes: bytes) -> dict[str, pd.DataFrame]:
-    """Read an Excel backup (export format) into a dict {table_name: df}."""
-    xls = pd.ExcelFile(io.BytesIO(xlsx_bytes))
-    data: dict[str, pd.DataFrame] = {}
-    for sheet in xls.sheet_names:
-        df = pd.read_excel(xls, sheet_name=sheet)
-        if df is None:
-            continue
-        # Normalize NaN to None for DB inserts
-        df = df.replace({np.nan: None})
-        data[str(sheet)] = df
-    return data
-
-
-def _truncate_or_delete_table(conn, table_name: str) -> None:
-    """Clear a table in a Postgres-safe way."""
-    # NOTE: We keep this very small to avoid accidental SQL injection.
-    safe = re.sub(r"[^a-zA-Z0-9_]+", "", table_name)
-    if safe != table_name:
-        raise ValueError(f"Invalid table name: {table_name}")
-    dialect = conn.engine.dialect.name.lower()
-    if dialect in {"postgresql", "postgres"}:
-        conn.execute(sql_text(f'TRUNCATE TABLE "{safe}" RESTART IDENTITY CASCADE'))
-    else:
-        conn.execute(sql_text(f'DELETE FROM {table_name}'))
-
-
-def _reset_serial_sequences(conn, table_name: str, df: pd.DataFrame) -> None:
-    """After inserting explicit IDs, ensure Postgres sequences are aligned."""
-    dialect = conn.engine.dialect.name.lower()
-    if dialect not in {"postgresql", "postgres"}:
-        return
-
-    # Reset any serial sequence associated with ID columns present in df.
-    # Some tables use a plain "id" primary key, others use "id_*".
-    for col in df.columns:
-        colname = str(col)
-        if not (colname == "id" or colname.startswith("id_")):
-            continue
-        # pg_get_serial_sequence returns the sequence name if this column is backed by a sequence
-        seq = conn.execute(
-            sql_text("SELECT pg_get_serial_sequence(:t, :c)"),
-            {"t": table_name, "c": colname},
-        ).scalar()
-        if not seq:
-            continue
-        conn.execute(
-            sql_text(
-                f"SELECT setval(:seq, COALESCE((SELECT MAX({colname}) FROM \"{table_name}\"), 1), true)"
-            ),
-            {"seq": seq},
-        )
-
-
-def save_admin_backup_to_db(xlsx_bytes: bytes, filename: str, note: str | None = None) -> int:
-    """Persist an uploaded backup into the database (BYTEA) so it survives restarts."""
-    require_admin_action()
-    engine = get_engine()
-    uploaded_by = st.session_state.get("auth_user") or st.session_state.get("auth_name") or "admin"
-    with engine.begin() as conn:
-        result = conn.execute(
-            sql_text(
-                """INSERT INTO admin_backups (filename, uploaded_by, note, content)
-                   VALUES (:filename, :uploaded_by, :note, :content)
-                   RETURNING id_backup"""
-            ),
-            {
-                "filename": filename,
-                "uploaded_by": uploaded_by,
-                "note": note,
-                "content": xlsx_bytes,
-            },
-        )
-        backup_id = int(result.scalar())
-    return backup_id
-
-
-def list_admin_backups() -> pd.DataFrame:
-    engine = get_engine()
-    try:
-        return query_to_df(
-            "SELECT id_backup, filename, uploaded_at, uploaded_by, note FROM admin_backups ORDER BY uploaded_at DESC",
-            {},
-        )
-    except Exception:
-        # If table doesn't exist yet (first run), return empty
-        return pd.DataFrame(columns=["id_backup", "filename", "uploaded_at", "uploaded_by", "note"])
-
-
-def load_admin_backup_bytes(backup_id: int) -> bytes:
-    require_admin_action()
-    engine = get_engine()
-    with engine.begin() as conn:
-        b = conn.execute(
-            sql_text("SELECT content FROM admin_backups WHERE id_backup = :id"),
-            {"id": int(backup_id)},
-        ).scalar()
-    if b is None:
-        raise ValueError("Backup not found.")
-    return bytes(b)
-
-
-def restore_from_excel_backup_bytes(xlsx_bytes: bytes) -> dict[str, int]:
-    """Restore database tables from an Excel backup. Returns {table: rows_inserted}."""
-    require_admin_action()
-    data = _read_excel_backup_bytes(xlsx_bytes)
-
-    # Restore order helps if foreign keys exist (even if most tables don't enforce them)
-    preferred_order = [
-        "breweries",
-        "suppliers",
-        "ingredients",
-        "stock_movements",
-        "purchase_orders",
-        "purchase_order_items",
-        "recipes",
-        "recipe_items",
-        "composite_products",
-        "composite_product_items",
-        "equipment",
-        "production_batches",
-        "production_events",
-        "production_consumptions",
-        "calendar_events",
-    ]
-    tables = [t for t in preferred_order if t in data] + [t for t in data.keys() if t not in preferred_order]
-
-    engine = get_engine()
-    inserted: dict[str, int] = {}
-
-    with engine.begin() as conn:
-        # Clear in reverse order to reduce FK issues
-        for table in reversed(tables):
-            _truncate_or_delete_table(conn, table)
-
-        # Insert in order
-        for table in tables:
-            df = data[table]
-            if df is None or df.empty:
-                inserted[table] = 0
-                continue
-
-            # Replace pandas NA with None for SQLAlchemy
-            df2 = df.where(pd.notnull(df), None)
-
-            # Write
-            df2.to_sql(table, con=conn, if_exists="append", index=False, method="multi")
-
-            # Align sequences if needed
-            _reset_serial_sequences(conn, table, df2)
-
-            inserted[table] = int(len(df2))
-
-    bump_db_version()
-    return inserted
-
-# -----------------------------
-# FUNÇÕES ESPECÍFICAS DO NEGÓCIO
-# -----------------------------
-def update_stock_from_purchase(ingredient_name, quantity):
-    """Atualiza o estoque após uma compra"""
-    return execute_query(
-        "UPDATE ingredients SET stock = stock + :quantity, last_updated = CURRENT_TIMESTAMP WHERE name = :ingredient_name",
-        {"quantity": quantity, "ingredient_name": ingredient_name}
-    )
-
-
-def update_stock_and_cost_from_purchase(ingredient_name: str, quantity: float, effective_unit_cost: float):
-    """Atualiza estoque + custo unitário (média ponderada) após uma compra.
-
-    O effective_unit_cost já deve incluir o rateio do frete por unidade.
-    """
-    try:
-        current = query_to_df(
-            "SELECT COALESCE(stock, 0) AS stock, COALESCE(unit_cost, 0) AS unit_cost FROM ingredients WHERE name = :n",
-            {"n": ingredient_name},
-        )
-        if current.empty:
-            # fallback: só atualiza estoque
-            return update_stock_from_purchase(ingredient_name, quantity)
-
-        cur_stock = float(current.iloc[0]["stock"] or 0)
-        cur_cost = float(current.iloc[0]["unit_cost"] or 0)
-        new_stock = cur_stock + float(quantity)
-
-        # média ponderada por estoque
-        if new_stock > 0:
-            new_cost = ((cur_stock * cur_cost) + (float(quantity) * float(effective_unit_cost))) / new_stock
+    u, h, p = setting("ADMIN_USER"), setting("ADMIN_PASSWORD_HASH"), setting("ADMIN_PASSWORD")
+    if u and (h or p):
+        users[str(u)] = {"name": str(setting("ADMIN_NAME", u)), "password": str(h or ""), "plain": str(p or "") if not h else "", "role": "admin"}
+    return users
+
+
+@st.cache_resource
+def _login_guard():
+    return {}
+
+
+def try_login(username, password):
+    """Devolve None se entrou, ou a mensagem de erro."""
+    guard, key = _login_guard(), (username or "").strip().lower()
+    fails, until = guard.get(key, (0, 0))
+    if time.time() < until:
+        return f"Too many attempts. Try again in {int(until - time.time()) + 1} seconds."
+    u = auth_users().get((username or "").strip())
+    ok = False
+    if u and password:
+        if u.get("plain"):
+            ok = hmac.compare_digest(password.encode(), u["plain"].encode())
         else:
-            new_cost = float(effective_unit_cost)
-
-        return execute_query(
-            """UPDATE ingredients
-               SET stock = stock + :q,
-                   unit_cost = :c,
-                   last_updated = CURRENT_TIMESTAMP
-               WHERE name = :n""",
-            {"q": float(quantity), "c": float(new_cost), "n": ingredient_name},
-        )
-    except Exception:
-        # never block purchase flow
-        return update_stock_from_purchase(ingredient_name, quantity)
-
-
-
-def save_purchase_order_fast(
-    transaction_type: str,
-    supplier: str,
-    order_number: str,
-    po_date: date,
-    freight_total: float,
-    notes: str,
-    recorded_by: str,
-    preview_rows: list[dict],
-) -> int:
-    """Persist a purchase order + items in a single transaction (much faster).
-
-    - Inserts header and all items with executemany
-    - Updates ingredient stock and (for purchases) unit_cost by weighted average
-    """
-    require_admin_action()
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-
-    header = {
-        "transaction_type": transaction_type,
-        "supplier": supplier,
-        "order_number": order_number,
-        "date": po_date,
-        "freight_total": float(freight_total) if transaction_type == "Purchase" else 0.0,
-        "notes": notes,
-        "recorded_by": recorded_by,
-    }
-
-    with engine.begin() as conn:
-        if dialect in {"postgresql", "postgres"}:
-            res = conn.execute(
-                sql_text(
-                    """
-                    INSERT INTO purchase_orders (transaction_type, supplier, order_number, date, freight_total, notes, recorded_by)
-                    VALUES (:transaction_type, :supplier, :order_number, :date, :freight_total, :notes, :recorded_by)
-                    RETURNING id_purchase_order
-                    """
-                ),
-                header,
-            )
-            po_id = int(res.scalar_one())
-        else:
-            res = conn.execute(
-                sql_text(
-                    """
-                    INSERT INTO purchase_orders (transaction_type, supplier, order_number, date, freight_total, notes, recorded_by)
-                    VALUES (:transaction_type, :supplier, :order_number, :date, :freight_total, :notes, :recorded_by)
-                    """
-                ),
-                header,
-            )
-            po_id = int(getattr(res, "lastrowid", 0) or 0)
-
-        items_payload = []
-        for row in preview_rows:
-            items_payload.append(
-                {
-                    "purchase_order_id": po_id,
-                    "ingredient": str(row["Ingredient"]),
-                    "quantity": float(row["Quantity"]),
-                    "unit": str(row.get("Unit", "") or ""),
-                    "unit_price": float(row["Unit Price"]),
-                    "freight_per_unit": float(row["Freight / Unit"]),
-                    "effective_unit_cost": float(row["Effective Unit Cost"]),
-                    "total_cost": float(row["Line Total"]),
-                }
-            )
-
-        if items_payload:
-            conn.execute(
-                sql_text(
-                    """
-                    INSERT INTO purchase_order_items (
-                        purchase_order_id, ingredient, quantity, unit,
-                        unit_price, freight_per_unit, effective_unit_cost, total_cost
-                    ) VALUES (
-                        :purchase_order_id, :ingredient, :quantity, :unit,
-                        :unit_price, :freight_per_unit, :effective_unit_cost, :total_cost
-                    )
-                    """
-                ),
-                items_payload,
-            )
-
-        # --- Stock / cost updates ---
-        # group by ingredient (in case user repeated an item)
-        agg = {}
-        for it in items_payload:
-            name = it["ingredient"]
-            a = agg.setdefault(name, {"qty": 0.0, "cost_total": 0.0})
-            a["qty"] += float(it["quantity"])
-            a["cost_total"] += float(it["quantity"]) * float(it["effective_unit_cost"])
-
-        names = list(agg.keys())
-        if names:
-            # fetch current stock/cost in a single query
-            params = {f"n{i}": n for i, n in enumerate(names)}
-            in_clause = ", ".join([f":n{i}" for i in range(len(names))])
-            cur_rows = conn.execute(
-                sql_text(
-                    f"SELECT name, COALESCE(stock,0) AS stock, COALESCE(unit_cost,0) AS unit_cost FROM ingredients WHERE name IN ({in_clause})"
-                ),
-                params,
-            ).fetchall()
-            cur_map = {r[0]: (float(r[1] or 0), float(r[2] or 0)) for r in cur_rows}
-
-            updates = []
-            for name in names:
-                cur_stock, cur_cost = cur_map.get(name, (0.0, 0.0))
-                add_qty = float(agg[name]["qty"])
-
-                if transaction_type == "Purchase":
-                    add_cost_total = float(agg[name]["cost_total"])
-                    new_stock = cur_stock + add_qty
-                    if new_stock > 0:
-                        new_cost = ((cur_stock * cur_cost) + add_cost_total) / new_stock
-                    else:
-                        new_cost = (add_cost_total / add_qty) if add_qty > 0 else cur_cost
-                    updates.append({"n": name, "q": add_qty, "c": float(new_cost)})
-                else:
-                    # Non-purchase transactions reduce stock
-                    updates.append({"n": name, "q": -add_qty, "c": cur_cost})
-
-            if updates:
-                if transaction_type == "Purchase":
-                    conn.execute(
-                        sql_text(
-                            """
-                            UPDATE ingredients
-                               SET stock = COALESCE(stock,0) + :q,
-                                   unit_cost = :c,
-                                   last_updated = CURRENT_TIMESTAMP
-                             WHERE name = :n
-                            """
-                        ),
-                        updates,
-                    )
-                else:
-                    conn.execute(
-                        sql_text(
-                            """
-                            UPDATE ingredients
-                               SET stock = COALESCE(stock,0) + :q,
-                                   last_updated = CURRENT_TIMESTAMP
-                             WHERE name = :n
-                            """
-                        ),
-                        [{"n": u["n"], "q": u["q"]} for u in updates],
-                    )
-
-
-        # --- Stock movement history (best-effort) ---
-        try:
-            unit_map = {}
-            for it in items_payload:
-                nm = str(it.get('ingredient') or '')
-                if nm and nm not in unit_map:
-                    unit_map[nm] = str(it.get('unit') or '')
-            mv_rows = []
-            for u in updates:
-                nm = str(u.get('n') or '')
-                dq = float(u.get('q') if 'q' in u else u.get('d') or 0)
-                if abs(dq) <= 1e-12 or not nm:
-                    continue
-                direction = 'IN' if dq > 0 else 'OUT'
-                src = supplier if direction == 'IN' else 'Inventory'
-                dst = 'Inventory' if direction == 'IN' else supplier
-                mv_rows.append({
-                    'movement_date': po_date,
-                    'ingredient_name': nm,
-                    'delta_qty': float(dq),
-                    'direction': direction,
-                    'unit': unit_map.get(nm, ''),
-                    'reason': str(transaction_type),
-                    'source': src,
-                    'destination': dst,
-                    'ref_table': 'purchase_orders',
-                    'ref_id': int(po_id),
-                    'order_id': int(po_id),
-                    'order_number': str(order_number),
-                    'created_by': str(recorded_by),
-                    'notes': (notes or ''),
-                })
-            if mv_rows:
-                conn.execute(
-                    sql_text(
-                        """
-                        INSERT INTO stock_movements
-                            (movement_date, ingredient_name, delta_qty, direction, unit,
-                             reason, source, destination, ref_table, ref_id, order_id, order_number, created_by, notes)
-                        VALUES
-                            (:movement_date, :ingredient_name, :delta_qty, :direction, :unit,
-                             :reason, :source, :destination, :ref_table, :ref_id, :order_id, :order_number, :created_by, :notes)
-                        """
-                    ),
-                    mv_rows,
-                )
-        except Exception:
-            pass
-    bump_db_version()
-    return po_id
-
-
-def _recalc_unit_cost_for_ingredients(conn, ingredient_names: list[str]):
-    """Recalculate ingredients.unit_cost as a weighted average of effective_unit_cost.
-
-    Semantics:
-    - 'Purchase' adds quantity and cost
-    - 'Return' subtracts quantity and cost (undoes/partially undoes a purchase)
-    - Other transaction types (Adjustment/Sample/Other) are ignored for unit_cost
-
-    This keeps unit_cost consistent if users correct mistakes via Return instead of editing/deleting.
-    """
-    ingredient_names = [str(n) for n in ingredient_names if str(n).strip()]
-    if not ingredient_names:
-        return
-
-    for ing in sorted(set(ingredient_names)):
-        row = conn.execute(
-            sql_text(
-                """
-                SELECT
-                    SUM(
-                        CASE
-                            WHEN o.transaction_type = 'Return' THEN -1 * (i.quantity * i.effective_unit_cost)
-                            ELSE (i.quantity * i.effective_unit_cost)
-                        END
-                    ) AS cost_total,
-                    SUM(
-                        CASE
-                            WHEN o.transaction_type = 'Return' THEN -1 * i.quantity
-                            ELSE i.quantity
-                        END
-                    ) AS qty_total
-                FROM purchase_order_items i
-                JOIN purchase_orders o ON o.id_purchase_order = i.purchase_order_id
-                WHERE o.transaction_type IN ('Purchase', 'Return')
-                  AND i.ingredient = :ing
-                """
-            ),
-            {"ing": ing},
-        ).fetchone()
-
-        cost_total = float(row[0] or 0.0) if row else 0.0
-        qty_total = float(row[1] or 0.0) if row else 0.0
-
-        if qty_total > 0:
-            avg_cost = cost_total / qty_total
-            conn.execute(
-                sql_text(
-                    """
-                    UPDATE ingredients
-                       SET unit_cost = :c,
-                           last_updated = CURRENT_TIMESTAMP
-                     WHERE name = :n
-                    """
-                ),
-                {"c": float(avg_cost), "n": ing},
-            )
-        else:
-            # If no purchase history remains, keep unit_cost as-is (don't zero it out automatically)
-            pass
-
-
-def update_purchase_order_fast(
-    po_id: int,
-    transaction_type: str,
-    supplier: str,
-    order_number: str,
-    po_date: date,
-    freight_total: float,
-    notes: str,
-    recorded_by: str,
-    preview_rows: list[dict],
-):
-    """Update a purchase order (header + items) and adjust inventory deltas.
-
-    We compute the *inventory impact* of the old order vs the new order and apply the delta to ingredients.stock.
-    Then we recalc unit_cost as weighted avg of purchase history for affected ingredients.
-    """
-    require_admin_action()
-    engine = get_engine()
-
-    with engine.begin() as conn:
-        # Load old header + items
-        old_hdr = conn.execute(
-            sql_text("SELECT transaction_type, supplier, order_number FROM purchase_orders WHERE id_purchase_order = :id"),
-            {"id": int(po_id)},
-        ).fetchone()
-        old_type = str(old_hdr[0] if old_hdr else "Purchase")
-
-        old_items = conn.execute(
-            sql_text(
-                """
-                SELECT ingredient, quantity
-                  FROM purchase_order_items
-                 WHERE purchase_order_id = :id
-                """
-            ),
-            {"id": int(po_id)},
-        ).fetchall()
-
-        # Aggregate old/new impacts
-        def impact_sign(t: str) -> float:
-            return 1.0 if str(t) == "Purchase" else -1.0
-
-        old_imp = {}
-        for ing, qty in old_items:
-            ing = str(ing)
-            old_imp[ing] = old_imp.get(ing, 0.0) + float(qty or 0.0) * impact_sign(old_type)
-
-        new_imp = {}
-        for row in preview_rows:
-            ing = str(row.get("Ingredient", "") or "")
-            qty = float(row.get("Quantity", 0.0) or 0.0)
-            if ing and qty:
-                new_imp[ing] = new_imp.get(ing, 0.0) + qty * impact_sign(transaction_type)
-
-        all_ings = sorted(set(list(old_imp.keys()) + list(new_imp.keys())))
-
-        # Header update
-        conn.execute(
-            sql_text(
-                """
-                UPDATE purchase_orders
-                   SET transaction_type = :transaction_type,
-                       supplier = :supplier,
-                       order_number = :order_number,
-                       date = :date,
-                       freight_total = :freight_total,
-                       notes = :notes,
-                       recorded_by = :recorded_by
-                 WHERE id_purchase_order = :id
-                """
-            ),
-            {
-                "transaction_type": transaction_type,
-                "supplier": supplier,
-                "order_number": order_number,
-                "date": po_date,
-                "freight_total": float(freight_total) if transaction_type == "Purchase" else 0.0,
-                "notes": notes,
-                "recorded_by": recorded_by,
-                "id": int(po_id),
-            },
-        )
-
-        # Replace items
-        conn.execute(
-            sql_text("DELETE FROM purchase_order_items WHERE purchase_order_id = :id"),
-            {"id": int(po_id)},
-        )
-
-        items_payload = []
-        for row in preview_rows:
-            items_payload.append(
-                {
-                    "purchase_order_id": int(po_id),
-                    "ingredient": str(row["Ingredient"]),
-                    "quantity": float(row["Quantity"]),
-                    "unit": str(row.get("Unit", "") or ""),
-                    "unit_price": float(row["Unit Price"]),
-                    "freight_per_unit": float(row["Freight / Unit"]),
-                    "effective_unit_cost": float(row["Effective Unit Cost"]),
-                    "total_cost": float(row["Line Total"]),
-                }
-            )
-
-        if items_payload:
-            conn.execute(
-                sql_text(
-                    """
-                    INSERT INTO purchase_order_items (
-                        purchase_order_id, ingredient, quantity, unit,
-                        unit_price, freight_per_unit, effective_unit_cost, total_cost
-                    ) VALUES (
-                        :purchase_order_id, :ingredient, :quantity, :unit,
-                        :unit_price, :freight_per_unit, :effective_unit_cost, :total_cost
-                    )
-                    """
-                ),
-                items_payload,
-            )
-
-        # Apply stock deltas
-        updates = []
-        for ing in all_ings:
-            delta = float(new_imp.get(ing, 0.0) - old_imp.get(ing, 0.0))
-            if abs(delta) > 1e-12:
-                updates.append({"n": ing, "d": delta})
-
-        if updates:
-            conn.execute(
-                sql_text(
-                    """
-                    UPDATE ingredients
-                       SET stock = COALESCE(stock,0) + :d,
-                           last_updated = CURRENT_TIMESTAMP
-                     WHERE name = :n
-                    """
-                ),
-                updates,
-            )
-
-
-        # --- Stock movement history for PO edit (best-effort) ---
-        try:
-            mv_rows = []
-            for u in updates:
-                nm = str(u.get('n') or '')
-                dq = float(u.get('d') or 0.0)
-                if abs(dq) <= 1e-12 or not nm:
-                    continue
-                direction = 'IN' if dq > 0 else 'OUT'
-                src = supplier if direction == 'IN' else 'Inventory'
-                dst = 'Inventory' if direction == 'IN' else supplier
-                mv_rows.append({
-                    'movement_date': po_date,
-                    'ingredient_name': nm,
-                    'delta_qty': float(dq),
-                    'direction': direction,
-                    'unit': '',
-                    'reason': f'PO Update ({transaction_type})',
-                    'source': src,
-                    'destination': dst,
-                    'ref_table': 'purchase_orders',
-                    'ref_id': int(po_id),
-                    'order_id': int(po_id),
-                    'order_number': str(order_number),
-                    'created_by': str(recorded_by),
-                    'notes': (notes or ''),
-                })
-            if mv_rows:
-                conn.execute(
-                    sql_text(
-                        """
-                        INSERT INTO stock_movements
-                            (movement_date, ingredient_name, delta_qty, direction, unit,
-                             reason, source, destination, ref_table, ref_id, order_id, order_number, created_by, notes)
-                        VALUES
-                            (:movement_date, :ingredient_name, :delta_qty, :direction, :unit,
-                             :reason, :source, :destination, :ref_table, :ref_id, :order_id, :order_number, :created_by, :notes)
-                        """
-                    ),
-                    mv_rows,
-                )
-        except Exception:
-            pass
-
-        # Recalc unit costs for affected ingredients
-        _recalc_unit_cost_for_ingredients(conn, all_ings)
-
-    bump_db_version()
-
-
-
-
-def delete_stock_movement_fast(stock_move_id: int, *, also_reverse_stock: bool = True) -> tuple[bool, str]:
-    """Delete one row from stock_movements.
-
-    If also_reverse_stock=True, it will ALSO reverse its inventory impact by applying:
-        ingredients.stock = ingredients.stock - movement.delta_qty
-
-    Notes:
-      - This is an admin-only action.
-      - If the movement references another entity (PO / production event), deleting it will NOT delete that entity.
-    """
-    require_admin_action()
-    engine = get_engine()
-    dialect = engine.dialect.name.lower()
-
-    # Resolve PK column for stock_movements
-    sm_cols = set(get_table_columns_cached('stock_movements', dialect) or [])
-    sm_id_col = 'id_stock_move' if 'id_stock_move' in sm_cols else ('id' if 'id' in sm_cols else None)
-
-    # Resolve stock column for ingredients
-    ing_cols = set(get_table_columns_cached('ingredients', dialect) or [])
-    ing_stock_col = 'stock' if 'stock' in ing_cols else ('quantity_in_stock' if 'quantity_in_stock' in ing_cols else None)
-    has_last_updated = ('last_updated' in ing_cols)
-
-    with engine.begin() as conn:
-        # Fetch movement row (best effort across schemas)
-        row = None
-        try:
-            if sm_id_col:
-                row = conn.execute(
-                    sql_text(f"SELECT * FROM stock_movements WHERE {sm_id_col} = :id"),
-                    {'id': int(stock_move_id)},
-                ).mappings().fetchone()
-        except Exception:
-            row = None
-
-        # Fallback if schema uses a different PK name
-        if row is None and not sm_id_col:
             try:
-                row = conn.execute(
-                    sql_text("SELECT * FROM stock_movements WHERE id_stock_move = :id"),
-                    {'id': int(stock_move_id)},
-                ).mappings().fetchone()
-            except Exception:
-                row = None
-
-        if row is None:
-            return False, "Movement not found."
-
-        ing_name = str(row.get('ingredient_name') or row.get('ingredient') or '')
-        try:
-            delta = float(row.get('delta_qty') or row.get('qty') or row.get('quantity') or 0.0)
-        except Exception:
-            delta = 0.0
-
-        # Reverse inventory impact
-        if also_reverse_stock and ing_name and ing_stock_col and abs(delta) > 1e-12:
-            try:
-                if has_last_updated:
-                    conn.execute(
-                        sql_text(
-                            f"UPDATE ingredients SET {ing_stock_col} = COALESCE({ing_stock_col},0) - :d, last_updated = CURRENT_TIMESTAMP WHERE name = :n"
-                        ),
-                        {'d': float(delta), 'n': ing_name},
-                    )
-                else:
-                    conn.execute(
-                        sql_text(
-                            f"UPDATE ingredients SET {ing_stock_col} = COALESCE({ing_stock_col},0) - :d WHERE name = :n"
-                        ),
-                        {'d': float(delta), 'n': ing_name},
-                    )
-            except Exception:
-                # If we can't update stock, we still allow deleting the movement row.
-                pass
-
-        # Delete movement row
-        try:
-            if sm_id_col:
-                conn.execute(
-                    sql_text(f"DELETE FROM stock_movements WHERE {sm_id_col} = :id"),
-                    {'id': int(stock_move_id)},
-                )
-            else:
-                conn.execute(
-                    sql_text("DELETE FROM stock_movements WHERE id_stock_move = :id"),
-                    {'id': int(stock_move_id)},
-                )
-        except Exception as e:
-            return False, f"Delete failed: {e}"
-
-    bump_db_version()
-    return True, "Movement deleted."
-
-
-def delete_purchase_order_fast(po_id: int):
-    """Hard-delete a purchase order + items, and reverse its inventory impact."""
-    require_admin_action()
-    engine = get_engine()
-
-    with engine.begin() as conn:
-        hdr = conn.execute(
-            sql_text("SELECT transaction_type FROM purchase_orders WHERE id_purchase_order = :id"),
-            {"id": int(po_id)},
-        ).fetchone()
-        old_type = str(hdr[0] if hdr else "Purchase")
-        supplier = str(hdr[1] if hdr and len(hdr) > 1 else "")
-        order_number = str(hdr[2] if hdr and len(hdr) > 2 else "")
-
-        items = conn.execute(
-            sql_text(
-                """
-                SELECT ingredient, quantity
-                  FROM purchase_order_items
-                 WHERE purchase_order_id = :id
-                """
-            ),
-            {"id": int(po_id)},
-        ).fetchall()
-
-        def impact_sign(t: str) -> float:
-            return 1.0 if str(t) == "Purchase" else -1.0
-
-        imp = {}
-        for ing, qty in items:
-            ing = str(ing)
-            imp[ing] = imp.get(ing, 0.0) + float(qty or 0.0) * impact_sign(old_type)
-
-        # Reverse impact
-        updates = []
-        for ing, signed_qty in imp.items():
-            delta = -float(signed_qty)
-            if abs(delta) > 1e-12:
-                updates.append({"n": ing, "d": delta})
-
-        if updates:
-            conn.execute(
-                sql_text(
-                    """
-                    UPDATE ingredients
-                       SET stock = COALESCE(stock,0) + :d,
-                           last_updated = CURRENT_TIMESTAMP
-                     WHERE name = :n
-                    """
-                ),
-                updates,
-            )
-
-        # --- Stock movement history for PO delete (best-effort) ---
-        try:
-            mv_rows = []
-            for u in updates:
-                nm = str(u.get('n') or '')
-                dq = float(u.get('d') or 0.0)
-                if abs(dq) <= 1e-12 or not nm:
-                    continue
-                direction = 'IN' if dq > 0 else 'OUT'
-                src = supplier if direction == 'IN' else 'Inventory'
-                dst = 'Inventory' if direction == 'IN' else supplier
-                mv_rows.append({
-                    'movement_date': pd.Timestamp.utcnow(),
-                    'ingredient_name': nm,
-                    'delta_qty': float(dq),
-                    'direction': direction,
-                    'unit': '',
-                    'reason': f'PO Delete (was {old_type})',
-                    'source': src,
-                    'destination': dst,
-                    'ref_table': 'purchase_orders',
-                    'ref_id': int(po_id),
-                    'order_id': int(po_id),
-                    'order_number': str(order_number),
-                    'created_by': str(st.session_state.get('auth_user', 'admin')),
-                    'notes': 'Purchase order deleted',
-                })
-            if mv_rows:
-                conn.execute(
-                    sql_text(
-                        """
-                        INSERT INTO stock_movements
-                            (movement_date, ingredient_name, delta_qty, direction, unit,
-                             reason, source, destination, ref_table, ref_id, order_id, order_number, created_by, notes)
-                        VALUES
-                            (:movement_date, :ingredient_name, :delta_qty, :direction, :unit,
-                             :reason, :source, :destination, :ref_table, :ref_id, :order_id, :order_number, :created_by, :notes)
-                        """
-                    ),
-                    mv_rows,
-                )
-        except Exception:
-            pass
-
-        # Delete children then header
-        conn.execute(
-            sql_text("DELETE FROM purchase_order_items WHERE purchase_order_id = :id"),
-            {"id": int(po_id)},
-        )
-        conn.execute(
-            sql_text("DELETE FROM purchase_orders WHERE id_purchase_order = :id"),
-            {"id": int(po_id)},
-        )
-
-        _recalc_unit_cost_for_ingredients(conn, list(imp.keys()))
-
-    bump_db_version()
-
-def update_stock_from_usage(ingredient_name, quantity):
-    """Atualiza o estoque após uso em produção"""
-    return execute_query(
-        "UPDATE ingredients SET stock = stock - :quantity, last_updated = CURRENT_TIMESTAMP WHERE name = :ingredient_name",
-        {"quantity": quantity, "ingredient_name": ingredient_name}
-    )
-
-def _quote_ident(name: str) -> str:
-    """Safely double-quote a SQL identifier."""
-    return '"' + str(name).replace('"', '""') + '"'
-
-
-def check_ingredient_usage(ingredient_id):
-    """Return True if ingredient appears in recipe_items (supports schema variations)."""
-    # Try to discover the ingredient FK column in recipe_items
-    try:
-        cols_df = query_to_df("SELECT * FROM recipe_items LIMIT 0")
-    except Exception:
-        # If table doesn't exist / can't be queried, assume not in use
-        return False
-
-    ing_col = _col(
-        cols_df,
-        'id_ingredient', 'ingredient_id', 'id_ing', 'ingredients_id', 'id_ingredients',
-        'fk_ingredient', 'ingredient', 'ingredient_fk'
-    )
-    if not ing_col:
-        return False
-
-    q = f"SELECT COUNT(*) as count FROM recipe_items WHERE {_quote_ident(ing_col)} = :ingredient_id"
-    try:
-        result = query_to_df(q, {"ingredient_id": ingredient_id})
-        return bool(result.iloc[0]['count'] > 0)
-    except Exception:
-        # Fallback: try without quoting (some DBs don't like quoted lower-case identifiers)
-        try:
-            q2 = f"SELECT COUNT(*) as count FROM recipe_items WHERE {ing_col} = :ingredient_id"
-            result = query_to_df(q2, {"ingredient_id": ingredient_id})
-            return bool(result.iloc[0]['count'] > 0)
-        except Exception:
-            return False
-
-
-
-def _col(df, *names):
-    """Return first matching column name (case-insensitive) or None."""
-    if df is None or df.empty:
-        return None
-    cols = {c.lower(): c for c in df.columns}
-    for n in names:
-        if n.lower() in cols:
-            return cols[n.lower()]
+                ok = bcrypt.checkpw(password.encode(), str(u.get("password", "")).encode())
+            except ValueError:
+                ok = False
+    if not ok:
+        if len(guard) > 500:
+            guard.clear()
+        guard[key] = (fails + 1, time.time() + (30 if fails + 1 >= 5 else 0))
+        return "Wrong username or password."
+    guard.pop(key, None)
+    role = u.get("role", "viewer")
+    st.session_state.update(logged_in=True, auth_user=username.strip(), auth_name=u.get("name", username), auth_role=role, visualization_mode=role != "admin")
     return None
 
 
-
-def _is_active_status(status_val) -> bool:
-    """Consider a batch/order active unless explicitly completed/cancelled."""
-    s = (str(status_val or '')).strip().lower()
-    return s not in {'completed', 'cancelled', 'canceled'}
+def is_admin():
+    return bool(st.session_state.get("logged_in")) and st.session_state.get("auth_role") == "admin"
 
 
-def _capacity_to_l(capacity_raw, volume_l: float | None = None) -> float:
-    """Parse a capacity value and return liters.
+def can_write():
+    return is_admin() and not st.session_state.get("visualization_mode", True) and not flag("READ_ONLY")
 
-    Accepts:
-      - numbers (assumed liters by default)
-      - strings like '2000', '2,000', '20 hL', '20hl', '30 L', '10 bbl', '100 gal'
-    Heuristic:
-      - if no unit is given and volume_l is provided, treat small capacities as hL when that makes sense.
-    """
+
+# ---------- Mensagens e ações ----------
+def flash(msg, icon=":material/check_circle:"):
+    """Mensagem que sobrevive ao rerun."""
+    st.session_state.setdefault("_flash", []).append((msg, icon))
+
+
+def act(fn, ok=None, then=None):
+    """Executa uma gravação. Mostra o erro em linguagem clara ou confirma e atualiza a tela."""
     try:
-        import numpy as _np
-        number_types = (int, float, _np.number)
-    except Exception:
-        number_types = (int, float)
-
-    cap_num = 0.0
-    unit = None
-
-    if capacity_raw is None:
-        cap_num = 0.0
-    elif isinstance(capacity_raw, number_types):
-        cap_num = float(capacity_raw)
-    else:
-        s = str(capacity_raw).strip().lower()
-        # keep unit hint before stripping
-        if 'hl' in s:
-            unit = 'hl'
-        elif 'bbl' in s:
-            unit = 'bbl'
-        elif 'gal' in s:
-            unit = 'gal'
-        elif re.search(r'\bl\b', s) or s.endswith('l') or ' liters' in s or ' litre' in s:
-            unit = 'l'
-        # normalize number formatting: '2,000' -> '2000', '2,5' -> '2.5'
-        s_num = s.replace(' ', '')
-        # if both comma and dot exist, assume comma is thousands sep
-        if ',' in s_num and '.' in s_num:
-            s_num = s_num.replace(',', '')
-        else:
-            s_num = s_num.replace(',', '.')
-        m = re.search(r"[-+]?\d+(?:\.\d+)?", s_num)
-        cap_num = float(m.group(0)) if m else 0.0
-
-    # Unit conversions
-    if unit == 'hl':
-        cap_l = cap_num * 100.0
-    elif unit == 'bbl':
-        cap_l = cap_num * 117.347765  # US beer barrel
-    elif unit == 'gal':
-        cap_l = cap_num * 3.78541     # US gallon
-    else:
-        cap_l = cap_num  # assume liters
-
-    # Heuristic: if no explicit unit and a volume is given, interpret as hL when it matches reality.
-    if unit is None and volume_l is not None:
-        try:
-            v = float(volume_l)
-        except Exception:
-            v = None
-        if v and cap_l > 0:
-            # Example: cap=20, volume=2000 => likely 20 hL
-            if cap_l < v and cap_l * 100.0 >= v - 1e-6:
-                cap_l = cap_l * 100.0
-
-    return float(cap_l)
-
-
-def _pick_col_from_cols(actual_cols, *candidates, contains_all=None, contains_any=None):
-    """Pick a column name from a list of column names.
-
-    1) Try exact matches (case-insensitive) for the provided candidates.
-    2) If none match, try a fuzzy search:
-       - contains_all: all of these substrings must be present
-       - contains_any: at least one of these substrings must be present
-
-    Returns the real column name as it appears in the DB, or None.
-    """
-    if not actual_cols:
+        res = fn()
+    except UserError as e:
+        st.error(str(e), icon=":material/error:")
         return None
-    cols_map = {str(c).lower(): c for c in actual_cols}
-
-    # exact
-    for cand in candidates:
-        if cand is None:
-            continue
-        key = str(cand).lower()
-        if key in cols_map:
-            return cols_map[key]
-
-    # fuzzy
-    cols_lower = [str(c).lower() for c in actual_cols]
-    contains_all = [s.lower() for s in (contains_all or [])]
-    contains_any = [s.lower() for s in (contains_any or [])]
-
-    for c_low, c_real in zip(cols_lower, actual_cols):
-        if contains_all and not all(s in c_low for s in contains_all):
-            continue
-        if contains_any and not any(s in c_low for s in contains_any):
-            continue
-        if contains_all or contains_any:
-            return c_real
-    return None
+    except Exception as e:
+        log.exception("write failed")
+        st.error(f"Nothing was saved. The database refused the change: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}", icon=":material/error:")
+        return None
+    if then:
+        then(res)
+    msg = ok(res) if callable(ok) else ok
+    if msg:
+        flash(msg)
+    st.rerun()
 
 
-def _ingredient_name_label_map(ingredients_df: pd.DataFrame) -> dict:
-    """Return a mapping {ingredient_name: "Manufacturer — Name"} for UI.
+# =====================================================================
+# 2. REGRAS DO NEGÓCIO
+# =====================================================================
+CLOSED = {"completed", "cancelled", "canceled", "done", "finished"}
+FACTOR = {"kg": ("m", 1000), "g": ("m", 1), "lb": ("m", 453.59237), "oz": ("m", 28.349523), "l": ("v", 1000), "ml": ("v", 1),
+          "hl": ("v", 100000), "gram": ("m", 1), "grams": ("m", 1), "kilogram": ("m", 1000), "liter": ("v", 1000), "liters": ("v", 1000)}
 
-    IMPORTANT: The app still stores and queries ingredients by *name* in many places
-    (legacy tables like recipe_items and purchase_order_items). This helper only
-    changes how options are displayed in dropdowns.
-    """
-    if ingredients_df is None or ingredients_df.empty:
-        return {}
 
-    name_col = _col(ingredients_df, 'name', 'ingredient_name', 'ingredient')
-    if not name_col:
-        return {}
+def convert(qty, a, b):
+    """Converte entre unidades de massa ou de volume. Devolve None se não forem compatíveis."""
+    a, b = txt(a).lower(), txt(b).lower()
+    if a == b or not a or not b:
+        return float(qty)
+    fa, fb = FACTOR.get(a), FACTOR.get(b)
+    if not fa or not fb or fa[0] != fb[0]:
+        return None
+    return float(qty) * fa[1] / fb[1]
 
-    mfg_col = _col(ingredients_df, 'manufacturer', 'brand', 'producer', 'maltster', 'maker')
 
+def to_stock(qty, unit, stock_unit, name=""):
+    q = convert(qty, unit, stock_unit)
+    if q is None:
+        raise UserError(f"{name}: can't convert {unit} to {stock_unit}. Fix the unit in the recipe or in Ingredients.")
+    return q
+
+
+def abv(og, fg):
+    """Teor alcoólico pela fórmula de Balling, com OG e FG em °P."""
+    og, fg = num(og), num(fg)
+    if og <= 0 or fg >= og:
+        return 0.0
+    real = 0.1808 * og + 0.8192 * fg
+    abw = (og - real) / (2.0665 - 0.010665 * og)
+    sg = 1 + fg / (258.6 - 227.1 * fg / 258.2)
+    return abw * sg / 0.794
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", txt(s)).lower()
+
+
+def unit_costs(df):
+    """Custo usado nos cálculos: o manual, se ligado; senão, o calculado pelas compras."""
+    manual = pd.to_numeric(df["unit_cost_manual"], errors="coerce").fillna(0)
+    use = (pd.to_numeric(df["use_manual_cost"], errors="coerce").fillna(0) > 0) & (manual > 0)
+    return pd.to_numeric(df["unit_cost"], errors="coerce").fillna(0).where(~use, manual)
+
+
+def ingredients():
+    df = T("ingredients")
+    cost = unit_costs(df)
+    stock = df["stock"].fillna(0)
+    return df.assign(stock=stock, cost=cost, value=stock.clip(lower=0) * cost, low_stock_threshold=df["low_stock_threshold"].fillna(0),
+                     low=stock < df["low_stock_threshold"].fillna(0))
+
+
+def ing_index():
+    """{nome normalizado: linha} para achar ingredientes pelo nome, como as tabelas antigas fazem."""
     out = {}
-    for _, r in ingredients_df.iterrows():
-        nm = r.get(name_col)
-        if nm is None or str(nm).strip() == "":
-            continue
-        nm_s = str(nm).strip()
-        mfg = str(r.get(mfg_col) or "").strip() if mfg_col else ""
-        out[nm_s] = f"{mfg} — {nm_s}" if mfg else nm_s
+    for r in ingredients().to_dict("records"):
+        out.setdefault(norm(r["name"]), r)
     return out
 
 
-def build_recipe_insert_dict(recipe_name, recipe_style, batch_volume, efficiency, og, fg, ibus, ebc, selected_brewery, brewery_name, description):
-    """Build a recipes-row payload that matches the *actual* recipes schema.
+def move_stock(t, moves, **ctx):
+    """Soma as variações no estoque e registra cada uma no histórico.
 
-    We look up the real column names and only set keys that exist. This prevents
-    'nan' / 'N/A' later when the DB uses different column names than the UI.
-
-    Note: UI inputs OG/FG are in °P. We store those values in whichever gravity
-    columns exist in the schema (including Plato targets).
+    moves: [(linha do ingrediente, variação na unidade do estoque)]. A conta é feita pelo banco
+    (stock = stock + x), então duas pessoas gravando ao mesmo tempo não se sobrescrevem.
     """
-    try:
-        actual_cols = get_table_columns_cached('recipes')
-    except Exception:
-        actual_cols = []
-
-    payload = {}
-
-    # Name/style/description
-    name_col = _pick_col_from_cols(actual_cols, 'name', 'recipe_name', 'title', contains_any=['name'])
-    if name_col:
-        payload[name_col] = recipe_name
-
-    style_col = _pick_col_from_cols(actual_cols, 'style', 'beer_style', 'type_style', contains_any=['style'])
-    if style_col:
-        payload[style_col] = recipe_style
-
-    desc_col = _pick_col_from_cols(actual_cols, 'description', 'notes', 'desc', contains_any=['desc','note'])
-    if desc_col:
-        payload[desc_col] = description
-
-    # Batch volume
-    batch_col = _pick_col_from_cols(
-        actual_cols,
-        'batch_volume', 'batch_size', 'batch_l', 'batch_volume_l', 'batch_volume_liters',
-        'volume_l', 'volume',
-        contains_any=['batch', 'volume']
-    )
-    if batch_col:
-        payload[batch_col] = float(batch_volume)
-
-    # Efficiency
-    eff_col = _pick_col_from_cols(
-        actual_cols,
-        'efficiency', 'brewhouse_efficiency', 'brew_efficiency', 'bh_efficiency',
-        'efficiency_pct', 'efficiency_percent',
-        contains_any=['eff']
-    )
-    if eff_col:
-        payload[eff_col] = float(efficiency)
-
-    # Brewery id / name
-    brew_id_col = _pick_col_from_cols(
-        actual_cols,
-        'brewery_id', 'id_brewery', 'target_brewery_id', 'id_target_brewery',
-        contains_all=['brewery'], contains_any=['id']
-    )
-    if brew_id_col:
-        payload[brew_id_col] = selected_brewery
-
-    brew_name_col = _pick_col_from_cols(actual_cols, 'brewery_name', 'target_brewery_name', contains_all=['brewery'], contains_any=['name'])
-    if brew_name_col:
-        payload[brew_name_col] = brewery_name
-
-    # Gravities (Plato)
-    og_col = _pick_col_from_cols(
-        actual_cols,
-        'og', 'target_og', 'og_target', 'og_planned',
-        'original_gravity', 'target_original_gravity',
-        'og_plato', 'original_gravity_plato', 'target_og_plato', 'target_original_gravity_plato',
-        contains_any=['og','original_gravity']
-    )
-    if og_col:
-        payload[og_col] = float(og)
-
-    fg_col = _pick_col_from_cols(
-        actual_cols,
-        'fg', 'target_fg', 'fg_target', 'fg_planned',
-        'final_gravity', 'target_final_gravity',
-        'fg_plato', 'final_gravity_plato', 'target_fg_plato', 'target_final_gravity_plato',
-        contains_any=['fg','final_gravity']
-    )
-    if fg_col:
-        payload[fg_col] = float(fg)
-
-    # IBU & Color
-    ibu_col = _pick_col_from_cols(actual_cols, 'ibus', 'ibu', 'target_ibu', 'ibu_target', contains_any=['ibu'])
-    if ibu_col:
-        payload[ibu_col] = float(ibus)
-
-    col_col = _pick_col_from_cols(actual_cols, 'ebc', 'color_ebc', 'colour_ebc', 'target_ebc', 'ebc_target', 'srm', 'color', contains_any=['ebc','srm','color'])
-    if col_col:
-        payload[col_col] = float(ebc)
-
-    # ABV (optional)
-    abv_val = (float(og) - float(fg)) * 0.524
-    abv_col = _pick_col_from_cols(actual_cols, 'abv', 'target_abv', contains_any=['abv'])
-    if abv_col:
-        payload[abv_col] = float(abv_val)
-
-    return payload
-
-def get_vessels_for_production(data: dict) -> list[str]:
-    """Best-effort list of vessels (tanks/BBT/serving) from equipment table."""
-    eq = data.get('equipment', None)
-    if eq is None or eq.empty:
-        return []
-    tcol = _col(eq, 'type')
-    ncol = _col(eq, 'name')
-    if not ncol:
-        return []
-    if tcol:
-        mask = eq[tcol].astype(str).str.lower().str.contains('tank|bbt|ferment|unitank|serv', regex=True, na=False)
-        out = eq.loc[mask, ncol].astype(str).tolist()
-        if out:
-            return sorted(dict.fromkeys(out))
-    out = eq[ncol].astype(str).tolist()
-    return sorted(dict.fromkeys(out))
+    moves = [(r, float(d)) for r, d in moves if abs(float(d)) > 1e-9]
+    if not moves:
+        return
+    t.touched |= {"ingredients", "stock_movements"}
+    pk = t.db.pk["ingredients"]
+    t.c.execute(text(f"UPDATE ingredients SET stock = COALESCE(stock, 0) + :d, last_updated = CURRENT_TIMESTAMP WHERE {pk} = :i"),
+                [{"d": d, "i": t.db.key("ingredients", r["id_ingredient"])} for r, d in moves])
+    when = ctx.pop("movement_date", None) or now()
+    src, dst = ctx.pop("source", None), ctx.pop("destination", None)
+    t.insert_many("stock_movements", [{"movement_date": when, "ingredient_name": r["name"], "delta_qty": d, "direction": "IN" if d > 0 else "OUT",
+                                       "unit": r["unit"], "source": src or ("Adjustment" if d > 0 else "Inventory"),
+                                       "destination": dst or ("Inventory" if d > 0 else "Adjustment"), "created_by": t.user, **ctx} for r, d in moves])
 
 
-def _norm_ing_name(s: str) -> str:
-    """Normalize ingredient names for matching (case/whitespace tolerant)."""
-    try:
-        s = str(s)
-    except Exception:
-        return ''
-    s = s.strip().lower()
-    s = re.sub(r"\s+", " ", s)
-    return s
+def check_stock(t, needs, allow=False):
+    """Confere o estoque atual no banco (não no cache) e trava as linhas até gravar."""
+    short = []
+    for r, q in sorted(needs, key=lambda x: int(num(x[0]["id_ingredient"]))):
+        have = num(t.get("ingredients", r["id_ingredient"]).get("stock"))
+        if have + 1e-9 < q:
+            short.append(f"{r['name']}: need {fmt(q)} {r['unit']}, have {fmt(have)}")
+    if short and not allow:
+        raise UserError("Not enough stock, so nothing was saved. " + "; ".join(short) + ".")
 
 
-def _find_ingredient_row_by_name(ing_df: pd.DataFrame, ingredient_name: str):
-    """Best-effort ingredient lookup by name.
-
-    Tries exact match, then normalized (case/whitespace) match. Returns a Series or None.
-    """
-    if ing_df is None or ing_df.empty:
-        return None
-    ncol = _col(ing_df, 'name')
-    if not ncol:
-        return None
-    # Exact match
-    m = ing_df[ing_df[ncol].astype(str) == str(ingredient_name)]
-    if not m.empty:
-        return m.iloc[0]
-    # Normalized match
-    qn = _norm_ing_name(ingredient_name)
-    if not qn:
-        return None
-    try:
-        ser = ing_df[ncol].astype(str).map(_norm_ing_name)
-        m2 = ing_df[ser == qn]
-        if not m2.empty:
-            return m2.iloc[0]
-    except Exception:
-        pass
-    return None
+# ---------- Compras ----------
+TX_TYPES = ["Purchase", "Return", "Adjustment", "Sample", "Other"]
 
 
-
-def _ingredient_effective_unit_cost(row) -> float:
-    """Return the unit cost that should be used in calculations.
-
-    If the ingredient has a manual override enabled, that value wins.
-    Falls back to unit_cost (or legacy cost_per_unit).
-    """
-    try:
-        use_manual = row.get("use_manual_cost", 0) if hasattr(row, "get") else 0
-        # Normalize booleans/strings
-        if isinstance(use_manual, str):
-            use_manual = 1 if use_manual.strip().lower() in {"1", "true", "yes", "y", "on"} else 0
-        try:
-            use_manual = int(float(use_manual or 0))
-        except Exception:
-            use_manual = 0
-
-        if use_manual:
-            v = None
-            try:
-                v = row.get("unit_cost_manual", None) if hasattr(row, "get") else None
-            except Exception:
-                v = None
-            if v is not None and str(v).strip().lower() not in {"", "nan", "none"}:
-                try:
-                    fv = float(v)
-                    if fv > 0:
-                        return float(fv)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-    # Fallbacks (calculated costs)
-    for k in ("unit_cost", "cost_per_unit"):
-        try:
-            v = row.get(k, None) if hasattr(row, "get") else None
-            if v is None or str(v).strip().lower() in {"", "nan", "none"}:
-                continue
-            return float(v)
-        except Exception:
-            continue
-    return 0.0
-
-
-
-def get_ingredient_unit_and_cost(data: dict, ingredient_name: str):
-    ing = data.get('ingredients', None)
-    if ing is None or ing.empty:
-        return None, 0.0
-    ncol = _col(ing, 'name')
-    ucol = _col(ing, 'unit')
-    ccol = _col(ing, 'unit_cost', 'cost_per_unit')
-    mcol = _col(ing, 'unit_cost_manual')
-    umcol = _col(ing, 'use_manual_cost')
-    if not ncol:
-        return None, 0.0
-    row = _find_ingredient_row_by_name(ing, ingredient_name)
-    if row is None:
-        return None, 0.0
-    unit = row.get(ucol) if ucol and ucol in ing.columns else None
-    try:
-        cost = _ingredient_effective_unit_cost(row)
-    except Exception:
-        cost = 0.0
-    return unit, float(cost or 0.0)
-
-
-
-def log_stock_movement(
-    *,
-    ingredient_name: str,
-    delta_qty: float,
-    unit: str | None = None,
-    reason: str | None = None,
-    source: str | None = None,
-    destination: str | None = None,
-    ref_table: str | None = None,
-    ref_id: int | None = None,
-    batch_id: int | None = None,
-    prod_event_id: int | None = None,
-    order_id: int | None = None,
-    order_number: str | None = None,
-    notes: str | None = None,
-    movement_date: datetime | date | None = None,
-    created_by: str | None = None,
-):
-    """Append a row to stock_movements (best-effort; never raises)."""
-    try:
-        created_by = created_by or st.session_state.get('auth_user', 'admin')
-    except Exception:
-        created_by = created_by or 'admin'
-
-    try:
-        dt = movement_date
-        if dt is None:
-            dt = pd.Timestamp.utcnow()
+def purchase_lines(lines, freight, by="Quantity"):
+    """Rateia o frete entre os itens, por quantidade ou por valor."""
+    qty = sum(x["qty"] for x in lines)
+    val = sum(x["qty"] * x["price"] for x in lines)
+    out = []
+    for x in lines:
+        if by == "Value" and val > 0:
+            f = freight * x["price"] / val
         else:
-            dt = pd.Timestamp(dt)
-    except Exception:
-        dt = pd.Timestamp.utcnow()
+            f = freight / qty if qty else 0
+        out.append({**x, "freight": f, "eff": x["price"] + f, "total": x["qty"] * (x["price"] + f)})
+    return out
 
-    direction = 'IN' if float(delta_qty) > 0 else 'OUT'
-    payload = {
-        'movement_date': dt,
-        'ingredient_name': str(ingredient_name),
-        'delta_qty': float(delta_qty),
-        'direction': direction,
-        'unit': (unit or ''),
-        'reason': reason or 'Adjustment',
-        'source': source or ('Unknown source' if direction == 'IN' else 'Inventory'),
-        'destination': destination or ('Inventory' if direction == 'IN' else 'Unknown usage'),
-        'ref_table': ref_table or '',
-        'ref_id': int(ref_id) if ref_id is not None else None,
-        'batch_id': int(batch_id) if batch_id is not None else None,
-        'prod_event_id': int(prod_event_id) if prod_event_id is not None else None,
-        'order_id': int(order_id) if order_id is not None else None,
-        'order_number': str(order_number) if order_number is not None else '',
-        'created_by': created_by,
-        'notes': str(notes) if notes is not None else '',
-    }
-    # Insert best-effort (ignore failures to avoid blocking stock updates)
+
+def save_purchase(kind, supplier, number, day, freight, notes, lines, corrects=None, money_sign=None):
+    """Grava o pedido, os itens, o estoque e o custo médio ponderado.
+
+    Compra: soma ao estoque e entra na média. Devolução: tira do estoque e sai da média.
+    Ajuste, amostra e outros: só mexem no estoque.
+    """
+    sign = 1 if kind == "Purchase" else -1
+    money = money_sign if money_sign is not None else {"Purchase": 1, "Return": -1}.get(kind, 0)
+    with tx() as t:
+        po = t.insert("purchase_orders", {"transaction_type": kind, "supplier": supplier, "order_number": number, "date": day, "freight_total": freight if kind == "Purchase" else 0,
+                                          "notes": notes, "recorded_by": t.user, "corrects_id": corrects})
+        t.insert_many("purchase_order_items", [{"purchase_order_id": po, "ingredient": x["row"]["name"], "quantity": x["qty"], "unit": x["row"]["unit"], "unit_price": x["price"],
+                                                "freight_per_unit": x["freight"], "effective_unit_cost": x["eff"], "total_cost": money * x["total"]} for x in lines])
+        if kind in {"Purchase", "Return"}:
+            agg = {}
+            for x in lines:
+                a = agg.setdefault(x["row"]["id_ingredient"], [0.0, 0.0])
+                a[0] += x["qty"]
+                a[1] += x["qty"] * x["eff"]
+            for iid, (q, v) in sorted(agg.items(), key=lambda kv: int(num(kv[0]))):
+                cur = t.get("ingredients", iid)
+                st0, c0 = max(num(cur.get("stock")), 0), num(cur.get("unit_cost"))
+                left = st0 + sign * q
+                new = (st0 * c0 + sign * v) / left if left > 1e-9 else c0
+                if kind == "Purchase" and (st0 <= 0 or c0 <= 0):
+                    new = v / q if q else c0
+                if new > 0:
+                    t.update("ingredients", iid, {"unit_cost": new})
+        move_stock(t, [(x["row"], sign * x["qty"]) for x in lines], reason=kind, movement_date=day, source=supplier if sign > 0 else "Inventory",
+                   destination="Inventory" if sign > 0 else supplier, ref_table="purchase_orders", ref_id=po, order_id=po, order_number=number, notes=notes)
+    return po
+
+
+def purchases_flat():
+    """Uma linha por item comprado, com o valor já no sinal certo (devolução é negativa, ajuste é zero)."""
+    it, po = T("purchase_order_items"), T("purchase_orders")
+    cols = ["id_purchase_order", "transaction_type", "supplier", "order_number", "date", "freight_total", "notes", "corrects_id"]
+    df = it.drop(columns=["created_date"], errors="ignore").merge(po[cols], left_on="purchase_order_id", right_on="id_purchase_order", how="left")
+    amount = df["total_cost"].fillna(0).abs()
+    df["spend"] = amount.where(df["transaction_type"] == "Purchase", -amount).where(df["transaction_type"].isin(["Purchase", "Return"]), 0.0)
+    df["qty_signed"] = df["quantity"].fillna(0).where(df["transaction_type"] == "Purchase", -df["quantity"].fillna(0))
+    old = T("purchases")
+    if len(old):
+        df = pd.concat([df, pd.DataFrame({"id_purchase_order": "", "transaction_type": "Purchase", "supplier": old["supplier_name"], "order_number": "", "date": old["purchase_date"],
+                                          "ingredient": old["ingredient_name"], "quantity": old["quantity"], "unit": old["unit"], "spend": old["total_cost"].fillna(0),
+                                          "effective_unit_cost": old["total_cost"] / old["quantity"].where(old["quantity"] > 0), "qty_signed": old["quantity"], "notes": old["notes"]})], ignore_index=True)
+    return df
+
+
+# ---------- Receitas ----------
+def recipe_items(rid):
+    ri = T("recipe_items")
+    return ri[ri["recipe_id"] == sid(rid)]
+
+
+def recipe_cost(rid):
+    """(custo total, itens sem cadastro ou com unidade incompatível)."""
+    idx, total, bad = ing_index(), 0.0, []
+    for r in recipe_items(rid).to_dict("records"):
+        row = idx.get(norm(r["ingredient_name"]))
+        q = convert(num(r["quantity"]), r["unit"], row["unit"]) if row else None
+        if q is None:
+            bad.append(r["ingredient_name"])
+        else:
+            total += q * row["cost"]
+    return total, bad
+
+
+def save_recipe(rid, d, lines):
+    if not d["name"].strip():
+        raise UserError("Give the recipe a name.")
+    if d["fg"] >= d["og"]:
+        raise UserError("FG must be lower than OG.")
+    if not lines:
+        raise UserError("Add at least one ingredient with a quantity.")
+    d = {**d, "name": d["name"].strip(), "abv": round(abv(d["og"], d["fg"]), 2)}
+    with tx() as t:
+        if rid:
+            old = T("recipes").set_index("id_recipe").loc[rid, "name"]
+            t.update("recipes", rid, d)
+            t.delete_where("recipe_items", "recipe_id", rid)
+            t.rename(old, d["name"], "production_batches.recipe_name", "composite_products.recipe_name")
+            if old != d["name"]:
+                t.touched.add("composite_product_items")
+                t.c.execute(text("UPDATE composite_product_items SET component_name = :n WHERE component_name = :o AND LOWER(component_type) = 'beer'"), {"n": d["name"], "o": old})
+        else:
+            rid = t.insert("recipes", d)
+        t.insert_many("recipe_items", [{"recipe_id": rid, "ingredient_name": x["name"], "quantity": x["qty"], "unit": x["unit"]} for x in lines])
+    return rid
+
+
+# ---------- Produção ----------
+def batches():
+    df = T("production_batches")
+    closed = df["status"].str.lower().isin(CLOSED)
+    vol = df["volume_remaining_l"].fillna(df["brewed_volume_l"]).fillna(df["planned_volume_l"]).fillna(0)
+    return df.assign(active=~closed, volume=vol.where(~closed, 0), label=[f"#{i}" + (f" ({c})" if c and c != i else "") + f" {n}" for i, c, n in zip(df["id_batch"], df["batch_code"], df["recipe_name"])],
+                     stage_name=df["stage"].replace({"Production Order": "Planned", "": "Planned"}))
+
+
+def meta(v):
     try:
-        insert_data('stock_movements', payload)
-    except Exception:
-        pass
+        d = json.loads(v) if txt(v) else {}
+        return d if isinstance(d, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
-def adjust_stock_for_ingredient(
-    data: dict,
-    ingredient_name: str,
-    delta_qty: float,
-    *,
-    reason: str | None = None,
-    source: str | None = None,
-    destination: str | None = None,
-    ref_table: str | None = None,
-    ref_id: int | None = None,
-    batch_id: int | None = None,
-    prod_event_id: int | None = None,
-    order_id: int | None = None,
-    order_number: str | None = None,
-    notes: str | None = None,
-    movement_date: datetime | date | None = None,
-):
-    """delta_qty: negative to consume, positive to add. Also logs to stock_movements."""
-    ing = data.get('ingredients', None)
-    if ing is None or ing.empty:
-        return
-    ncol = _col(ing, 'name')
-    scol = _col(ing, 'stock', 'quantity_in_stock')
-    idcol = _col(ing, 'id_ingredient', 'ingredient_id', 'id')
-    ucol = _col(ing, 'unit')
-    if not (ncol and scol and idcol):
-        return
-    row = _find_ingredient_row_by_name(ing, ingredient_name)
-    if row is None:
-        return
-
-    try:
-        prev_stock = float(row.get(scol) or 0)
-    except Exception:
-        prev_stock = 0.0
-
-    new_stock = prev_stock + float(delta_qty)
-    update_data('ingredients', {scol: new_stock}, f"{idcol} = :id", {'id': row[idcol]})
-
-    try:
-        unit0 = str(row.get(ucol) or '') if ucol and ucol in ing.columns else ''
-    except Exception:
-        unit0 = ''
-
-    # Log movement (best-effort)
-    log_stock_movement(
-        ingredient_name=str(ingredient_name),
-        delta_qty=float(delta_qty),
-        unit=unit0,
-        reason=reason,
-        source=source,
-        destination=destination,
-        ref_table=ref_table,
-        ref_id=ref_id,
-        batch_id=batch_id,
-        prod_event_id=prod_event_id,
-        order_id=order_id,
-        order_number=order_number,
-        notes=notes,
-        movement_date=movement_date,
-    )
+def batch_events(bid):
+    ev = T("production_events")
+    ev = ev[ev["batch_id"] == sid(bid)]
+    return ev.assign(m=[meta(x) for x in ev["meta"]]).sort_values(["event_date", "id_prod_event"], kind="stable")
 
 
-def sum_production_costs(data: dict, batch_id: int):
-    cons = data.get('production_consumptions', pd.DataFrame())
-    if cons is None or cons.empty:
-        return 0.0
-    bid_col = _col(cons, 'batch_id')
-    tcol = _col(cons, 'total_cost')
-    if not (bid_col and tcol):
-        return 0.0
-    sub = cons[cons[bid_col] == batch_id]
-    try:
-        return float(sub[tcol].fillna(0).sum())
-    except Exception:
-        return 0.0
+def readings(bid):
+    ev = batch_events(bid)
+    ev = ev[ev["event_type"].str.lower() == "reading"]
+    for c, k in (("gravity", "gravity_plato"), ("temp", "temp_c"), ("pressure", "pressure_bar"), ("ph", "ph")):
+        ev = ev.assign(**{c: pd.Series([num(m.get(k), None) for m in ev["m"]], index=ev.index, dtype=float)})
+    return ev
 
 
-def generate_production_report_pdf_bytes(batch_id: int) -> bytes:
-    """Build a production report PDF for the given batch and return raw PDF bytes (A4)."""
-    from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-    from reportlab.platypus import Image as RLImage
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib import colors
-    from reportlab.lib.units import mm
-    from datetime import datetime
+def batch_cost(bid):
+    """Custo dos materiais do lote: (cerveja, embalagem)."""
+    c = T("production_consumptions")
+    c = c[c["batch_id"] == sid(bid)]
+    pack = c["meta"].str.contains('"Kegging"', regex=False)
+    return float(c.loc[~pack, "total_cost"].sum()), float(c.loc[pack, "total_cost"].sum())
 
-    # Optional: embed fermentation charts when readings exist
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:
-        plt = None
 
-    data2 = get_all_data()
-    batches = data2.get('production_batches', pd.DataFrame())
-    events = data2.get('production_events', pd.DataFrame())
-    cons = data2.get('production_consumptions', pd.DataFrame())
-    kegs = data2.get('production_keg_runs', pd.DataFrame())
-    recipes = data2.get('recipes', pd.DataFrame())
+def occupied():
+    """{nome do tanque: lote ativo que está nele}."""
+    b = batches()
+    return {r["current_vessel"]: r for r in b[b["active"] & (b["current_vessel"] != "")].to_dict("records")}
 
-    # Resolve batch row
-    b: dict = {}
-    if batches is not None and not batches.empty:
-        bid_col = _col(batches, 'id_batch', 'batch_id', 'id')
-        if bid_col:
-            mm_b = batches[batches[bid_col] == batch_id]
-            if not mm_b.empty:
-                b = mm_b.iloc[0].to_dict()
 
-    # Related tables
-    ev = pd.DataFrame()
-    if events is not None and not events.empty:
-        e_bid = _col(events, 'batch_id')
-        if e_bid:
-            ev = events[events[e_bid] == batch_id].copy()
+def capacity_ok(cap, vol):
+    cap = num(cap)
+    if 0 < cap <= 60 and vol >= cap * 10:
+        cap *= 100  # capacidade cadastrada em hL
+    return cap <= 0 or vol <= cap * 1.0 + 1e-6
 
-    co = pd.DataFrame()
-    if cons is not None and not cons.empty:
-        c_bid = _col(cons, 'batch_id')
-        if c_bid:
-            co = cons[cons[c_bid] == batch_id].copy()
 
-    kg = pd.DataFrame()
-    if kegs is not None and not kegs.empty:
-        k_bid = _col(kegs, 'batch_id')
-        if k_bid:
-            kg = kegs[kegs[k_bid] == batch_id].copy()
+STATE = ["status", "stage", "current_vessel", "volume_remaining_l", "brewed_volume_l", "og", "efficiency", "loss_l", "finished_date"]
 
-    total_cost = sum_production_costs(data2, batch_id)
 
-    # Pull some recipe stats if possible
-    recipe_stats: dict = {}
-    try:
-        rid = b.get('recipe_id', None)
-        if rid is not None and recipes is not None and not recipes.empty:
-            rid_col = _col(recipes, 'id_recipe', 'recipe_id', 'id')
-            if rid_col:
-                mrec = recipes[recipes[rid_col].astype(str) == str(rid)]
-                if not mrec.empty:
-                    recipe_stats = mrec.iloc[0].to_dict()
-    except Exception:
-        recipe_stats = {}
+def snapshot(b):
+    """Estado do lote antes da ação, guardado no evento para poder desfazer."""
+    return {k: (str(b[k])[:10] if k == "finished_date" and txt(b.get(k)) else (None if txt(b.get(k)) == "" and k not in {"current_vessel"} else b[k])) for k in STATE}
 
-    def _safe(v) -> str:
-        if v is None:
-            return ''
-        s = str(v)
-        return '' if s.lower() == 'nan' else s
 
-    def _fmt_num(v, decimals=None):
-        try:
-            if v is None or str(v).lower() == 'nan' or str(v).strip() == '':
-                return ''
-            fv = float(v)
-            if decimals is None:
-                return f"{fv:g}"
-            return f"{fv:.{decimals}f}"
-        except Exception:
-            return _safe(v)
+def log_event(t, b, kind, day, extra=None, to=None, notes="", undo=True):
+    m = {"action": kind, **(extra or {})}
+    if undo:
+        m["prev"] = snapshot(b)
+    return t.insert("production_events", {"batch_id": b["id_batch"], "event_type": kind, "event_date": day, "from_vessel": b["current_vessel"], "to_vessel": b["current_vessel"] if to is None else to,
+                                          "notes": notes, "created_by": t.user, "meta": json.dumps(m, ensure_ascii=False, default=str)})
 
-    def _first_nonempty(*vals):
-        for v in vals:
-            if v is None:
-                continue
-            s = str(v).strip()
-            if s and s.lower() != 'nan':
-                return v
-        return ''
 
-    # Batch basics
-    planned_vol = _first_nonempty(b.get('planned_volume_l'), b.get('planned_volume'))
-    planned_date = ''
-    try:
-        cd = b.get('created_date')
-        if cd is not None and str(cd).strip() and str(cd).lower() != 'nan':
-            dtv = pd.to_datetime(cd, errors='coerce')
-            if not pd.isna(dtv):
-                planned_date = dtv.date().isoformat()
-    except Exception:
-        planned_date = _safe(b.get('created_date'))
-    brewed_vol = _first_nonempty(b.get('brewed_volume_l'), b.get('volume_brewed_l'), b.get('actual_volume_l'))
-    og = _first_nonempty(b.get('og'))
-    eff = _first_nonempty(b.get('efficiency'))
-    stage = _first_nonempty(b.get('stage'))
-    status = _first_nonempty(b.get('status'))
-    vessel = _first_nonempty(b.get('current_vessel'), b.get('vessel'), b.get('fermenter'))
+def fresh_batch(t, b):
+    """Relê o lote dentro da transação, para não trabalhar com dados velhos."""
+    cur = t.get("production_batches", b["id_batch"])
+    if txt(cur.get("status")).lower() in CLOSED:
+        raise UserError("This batch is already closed. Refresh the page.")
+    return {**b, **{k: cur.get(k) for k in STATE}, "current_vessel": txt(cur.get("current_vessel")), "volume": num(cur.get("volume_remaining_l"), num(cur.get("planned_volume_l")))}
 
-    ibu = _first_nonempty(
-        recipe_stats.get('ibus'),
-        recipe_stats.get('ibu'),
-        recipe_stats.get('IBU'),
-        recipe_stats.get('target_ibu'),
-        recipe_stats.get('ibu_target'),
-    )
-    color_val = _first_nonempty(
-        recipe_stats.get('ebc'),
-        recipe_stats.get('color_ebc'),
-        recipe_stats.get('colour_ebc'),
-        recipe_stats.get('target_ebc'),
-        recipe_stats.get('ebc_target'),
-        recipe_stats.get('srm'),
-        recipe_stats.get('color'),
-        recipe_stats.get('colour'),
-        recipe_stats.get('color_srm'),
-    )
 
-    # Sort events by date if possible
-    if ev is not None and not ev.empty:
-        dtcol = _col(ev, 'event_date')
-        try:
-            if dtcol:
-                ev[dtcol] = pd.to_datetime(ev[dtcol], errors='coerce')
-                ev = ev.sort_values(dtcol)
-        except Exception:
-            pass
+def consume(t, b, ev, kind, lines, allow=False, day=None):
+    """Baixa os ingredientes do estoque e registra o custo no lote."""
+    need_ = {}
+    for x in lines:
+        r = x["row"]
+        x["sq"] = to_stock(x["qty"], x.get("unit") or r["unit"], r["unit"], r["name"])
+        n = need_.setdefault(r["id_ingredient"], [r, 0.0])
+        n[1] += x["sq"]
+    check_stock(t, [tuple(v) for v in need_.values()], allow)
+    move_stock(t, [(x["row"], -x["sq"]) for x in lines], reason=kind, destination=f"Batch #{b['id_batch']} ({kind})", ref_table="production_events", ref_id=ev,
+               batch_id=b["id_batch"], prod_event_id=ev, movement_date=day)
+    t.insert_many("production_consumptions", [{"batch_id": b["id_batch"], "prod_event_id": ev, "ingredient_id": x["row"]["id_ingredient"], "ingredient_name": x["row"]["name"], "quantity": x["sq"],
+                                               "unit": x["row"]["unit"], "unit_cost": x["row"]["cost"], "total_cost": x["sq"] * x["row"]["cost"],
+                                               "meta": json.dumps({"event": kind, **({"source": x["source"]} if x.get("source") else {})})} for x in lines])
+    return sum(x["sq"] * x["row"]["cost"] for x in lines)
 
-    # PDF build
+
+def vacate(t, vessel, day):
+    """Tanque esvaziado entra na fila de limpeza."""
+    eq = T("equipment")
+    for i in eq.loc[eq["name"] == vessel, "id_equipment"] if vessel else []:
+        t.update("equipment", i, {"status": "Cleaning", "cleaning_due": day})
+
+
+def record_brew(b, day, vol, og, eff, vessel, notes, lines, allow):
+    if vol <= 0:
+        raise UserError("Enter the brewed volume.")
+    if not vessel:
+        raise UserError("Choose a fermenter.")
+    with tx() as t:
+        b = fresh_batch(t, b)
+        if t.rows("SELECT 1 FROM production_events WHERE batch_id = :b AND LOWER(event_type) = 'brew'", b=int(b["id_batch"])):
+            raise UserError("This batch already has a brew recorded.")
+        claim_vessel(t, vessel, b["id_batch"])
+        ev = log_event(t, b, "Brew", day, {"og": og, "efficiency": eff, "volume_l": vol}, to=vessel, notes=notes)
+        cost = consume(t, b, ev, "Brew", lines, allow, day)
+        t.update("production_batches", b["id_batch"], {"status": "In Progress", "stage": "Fermenting", "current_vessel": vessel, "volume_remaining_l": vol, "brewed_volume_l": vol, "og": og, "efficiency": eff})
+        mark_in_use(t, vessel)
+    return cost
+
+
+def claim_vessel(t, vessel, bid):
+    q = "SELECT batch_code FROM production_batches WHERE current_vessel = :v AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled', 'canceled', 'done', 'finished') AND "
+    if t.rows(q + t.db.pk["production_batches"] + " <> :b", v=vessel, b=t.db.key("production_batches", bid)):
+        raise UserError(f"{vessel} is already in use by another batch.")
+
+
+def mark_in_use(t, vessel):
+    eq = T("equipment")
+    for i in eq.loc[eq["name"] == vessel, "id_equipment"]:
+        t.update("equipment", i, {"status": "In Use", "cleaning_due": None})
+
+
+def record_addition(b, kind, day, notes, lines):
+    if not lines:
+        raise UserError("Add at least one ingredient with a quantity.")
+    with tx() as t:
+        b = fresh_batch(t, b)
+        ev = log_event(t, b, kind, day, notes=notes)
+        return consume(t, b, ev, kind, lines, day=day)
+
+
+def record_transfer(b, day, to, loss, notes):
+    if not to:
+        raise UserError("Choose the destination tank.")
+    with tx() as t:
+        b = fresh_batch(t, b)
+        if loss > b["volume"]:
+            raise UserError("The loss can't be larger than the volume in the tank.")
+        claim_vessel(t, to, b["id_batch"])
+        log_event(t, b, "Transfer", day, {"loss_l": loss}, to=to, notes=notes)
+        t.update("production_batches", b["id_batch"], {"current_vessel": to, "volume_remaining_l": b["volume"] - loss, "loss_l": num(b["loss_l"]) + loss})
+        vacate(t, b["current_vessel"], day)
+        mark_in_use(t, to)
+
+
+def product_bom(cid):
+    """(litros por unidade, [(nome, quantidade, unidade, tipo)])."""
+    it = T("composite_product_items")
+    it = it[it["composite_id"] == sid(cid)]
+    beer = it["component_type"].str.lower() == "beer"
+    p = T("composite_products").set_index("id_composite")
+    liters = float(it.loc[beer, "quantity"].sum()) or (num(p.loc[cid, "beer_liters_per_unit"]) if cid in p.index else 0)
+    return liters, [(r["component_name"], num(r["quantity"]), r["unit"], r["component_type"]) for r in it[~beer].to_dict("records")]
+
+
+def kegging_plan(b, cid, units):
+    """Calcula volume, embalagens e custo por unidade, sem gravar nada."""
+    liters, comps = product_bom(cid)
+    idx, lines, unknown = ing_index(), [], []
+    for name, q, unit, _ in comps:
+        r = idx.get(norm(name))
+        if r:
+            lines.append({"row": r, "qty": q * units, "unit": unit or r["unit"]})
+        else:
+            unknown.append(name)
+    beer_cost, _ = batch_cost(b["id_batch"])
+    per_l = beer_cost / num(b["brewed_volume_l"]) if num(b["brewed_volume_l"]) > 0 else 0
+    pack = sum((convert(x["qty"], x["unit"], x["row"]["unit"]) or 0) * x["row"]["cost"] for x in lines)
+    total = per_l * liters * units + pack
+    return {"liters": liters * units, "per_unit_l": liters, "lines": lines, "unknown": unknown, "total": total, "unit_cost": total / units if units else 0}
+
+
+def record_kegging(b, day, product, units, warehouse, notes):
+    cid = product["id_composite"]
+    with tx() as t:
+        b = fresh_batch(t, b)
+        p = kegging_plan(b, cid, units)
+        if p["per_unit_l"] <= 0:
+            raise UserError("This product has no beer volume per unit. Edit it in Products first.")
+        if p["liters"] > b["volume"] + 1e-6:
+            raise UserError(f"{fmt(units)} units need {fmt(p['liters'])} L, but the tank has {fmt(b['volume'])} L.")
+        ev = log_event(t, b, "Kegging", day, {"composite_id": cid, "composite_name": product["name"], "units": units, "liters": p["liters"]}, notes=notes)
+        consume(t, b, ev, "Kegging", p["lines"], day=day)
+        cur = product["price_currency"] or CUR
+        t.insert("composite_inventory", {"composite_id": cid, "composite_name": product["name"], "warehouse": warehouse, "quantity_units": units, "movement_date": day, "reason": "Kegging",
+                                         "unit_cost": p["unit_cost"], "total_cost": p["total"], "currency": cur, "notes": notes, "prod_event_id": ev})
+        t.insert("production_keg_runs", {"batch_id": b["id_batch"], "prod_event_id": ev, "product_name": b["recipe_name"], "beer_volume_l": p["liters"], "keg_size_l": p["per_unit_l"], "keg_count": int(units), "warehouse": warehouse,
+                                         "actual_cost": p["total"], "composite_id": cid, "composite_name": product["name"], "units_produced": units, "output_unit": product["output_unit"] or "unit", "notes": notes})
+        t.update("composite_products", cid, {"kegging_unit_cost": p["unit_cost"], "unit_price_source": "kegging", "last_unit_price_update": now()})
+        left = b["volume"] - p["liters"]
+        t.update("production_batches", b["id_batch"], {"volume_remaining_l": max(left, 0), "stage": "Kegging" if left > 1e-6 else "Ready to Finish", "status": "In Progress"})
+    return p
+
+
+FINISH = {"loss": "Write it off as loss", "serve": "Move it to a serving tank", "keep": "Keep it in the tank, only record a loss"}
+
+
+def record_finish(b, day, mode, loss, serving, notes):
+    with tx() as t:
+        b = fresh_batch(t, b)
+        rem = b["volume"]
+        loss = rem if mode == "loss" else loss
+        if loss > rem + 1e-6:
+            raise UserError("The loss can't be larger than the volume in the tank.")
+        if mode == "keep":
+            if loss <= 0:
+                raise UserError("Enter the volume lost.")
+            log_event(t, b, "Loss", day, {"loss_l": loss}, notes=notes)
+            t.update("production_batches", b["id_batch"], {"loss_l": num(b["loss_l"]) + loss, "volume_remaining_l": rem - loss})
+            return
+        if mode == "serve":
+            if not serving:
+                raise UserError("Choose the serving tank.")
+            claim_vessel(t, serving, b["id_batch"])
+        log_event(t, b, "Finish Batch", day, {"loss_l": loss, "remaining_action": mode, "serving_l": rem - loss if mode == "serve" else 0}, to=serving if mode == "serve" else "", notes=notes)
+        t.update("production_batches", b["id_batch"], {"loss_l": num(b["loss_l"]) + loss, "volume_remaining_l": rem - loss, "finished_date": day, "status": "Completed", "stage": "Completed",
+                                                       "current_vessel": serving if mode == "serve" else ""})
+        if b["current_vessel"] != serving:
+            vacate(t, b["current_vessel"], day)
+
+
+def undo_info(bid):
+    """Última ação do lote que pode ser desfeita, ou None. Leituras não contam."""
+    ev = batch_events(bid)
+    ev = ev[ev["event_type"].str.lower() != "reading"]
+    if ev.empty:
+        return None
+    last = ev.assign(n=pd.to_numeric(ev["id_prod_event"], errors="coerce")).sort_values("n").iloc[-1]
+    if "prev" not in last["m"] and (last["event_type"].lower() != "brew" or len(ev) > 1):
+        return None  # gravada pela versão antiga, sem o estado anterior
+    return last
+
+
+def undo_last(b):
+    ev = undo_info(b["id_batch"])
+    if ev is None:
+        raise UserError("There is nothing to undo on this batch.")
+    eid, kind = ev["id_prod_event"], ev["event_type"]
+    prev = ev["m"].get("prev") or {"status": "Planned", "stage": "Production Order", "current_vessel": "", "volume_remaining_l": num(b["planned_volume_l"]) or None, "brewed_volume_l": None, "og": None, "efficiency": None}
+    with tx() as t:
+        t.get("production_batches", b["id_batch"])
+        if not t.rows(f"SELECT 1 FROM production_events WHERE {t.db.pk['production_events']} = :e", e=int(eid)):
+            raise UserError("This action was already undone.")
+        if prev.get("current_vessel"):
+            claim_vessel(t, prev["current_vessel"], b["id_batch"])
+        if kind == "Kegging":
+            inv = t.rows("SELECT composite_id, warehouse, quantity_units FROM composite_inventory WHERE prod_event_id = :e", e=int(eid))
+            for r in inv:
+                have = num(t.rows("SELECT SUM(quantity_units) AS q FROM composite_inventory WHERE composite_id = :c AND warehouse = :w", c=r["composite_id"], w=r["warehouse"])[0]["q"])
+                if have + 1e-9 < num(r["quantity_units"]):
+                    raise UserError("Some of these units already left the warehouse, so this kegging can't be undone.")
+            t.delete_where("composite_inventory", "prod_event_id", eid)
+            t.delete_where("production_keg_runs", "prod_event_id", eid)
+        # O histórico de estoque é a fonte da verdade: devolve exatamente o que saiu
+        idx = ing_index()
+        mv = t.rows("SELECT ingredient_name, SUM(delta_qty) AS d FROM stock_movements WHERE prod_event_id = :e GROUP BY ingredient_name", e=int(eid))
+        lost = [r["ingredient_name"] for r in mv if norm(r["ingredient_name"]) not in idx]
+        if lost:
+            raise UserError("These ingredients no longer exist, so the stock can't be returned: " + ", ".join(lost))
+        move_stock(t, [(idx[norm(r["ingredient_name"])], -num(r["d"])) for r in mv], reason=f"Undo {kind}", source=f"Batch #{b['id_batch']} (undo)", destination="Inventory", batch_id=b["id_batch"],
+                   ref_table="production_batches", ref_id=b["id_batch"])
+        t.delete_where("production_consumptions", "prod_event_id", eid)
+        t.delete("production_events", eid)
+        t.update("production_batches", b["id_batch"], prev)
+        if b["current_vessel"] and b["current_vessel"] != prev.get("current_vessel"):
+            eq = T("equipment")
+            for i in eq.loc[eq["name"] == b["current_vessel"], "id_equipment"]:
+                t.update("equipment", i, {"status": "Empty"})
+        if prev.get("current_vessel"):
+            mark_in_use(t, prev["current_vessel"])
+    return kind
+
+
+# ---------- Produtos e pedidos ----------
+def on_hand():
+    """Estoque de produto acabado por depósito e produto."""
+    inv = T("composite_inventory")
+    inv = inv.assign(quantity_units=inv["quantity_units"].fillna(0))
+    inv.loc[inv["warehouse"] == "", "warehouse"] = "Main"
+    g = inv.groupby(["composite_id", "warehouse"], as_index=False)["quantity_units"].sum()
+    names = T("composite_products")[["id_composite", "name", "output_unit", "manual_unit_price", "kegging_unit_cost", "price_currency"]]
+    g = g.merge(names, left_on="composite_id", right_on="id_composite", how="left")
+    last = inv.drop_duplicates("composite_id", keep="last").set_index("composite_id")["composite_name"]
+    pos = inv[(inv["quantity_units"] > 0) & inv["unit_cost"].notna()]
+    avg = (pos["quantity_units"] * pos["unit_cost"]).groupby(pos["composite_id"]).sum() / pos.groupby("composite_id")["quantity_units"].sum() if len(pos) else pd.Series(dtype=float)
+    last = last.to_dict()
+    g["name"] = pd.Series([txt(n) or last.get(i) or "Unknown product" for n, i in zip(g["name"], g["composite_id"])], index=g.index, dtype=object)
+    g["cost"] = lookup(g["composite_id"], avg, float("nan")).fillna(g["kegging_unit_cost"])
+    return g.rename(columns={"quantity_units": "units"})
+
+
+def warehouses():
+    d = T("deposits")
+    names = d.loc[d["status"].str.lower() != "inactive", "name"].tolist()
+    return list(dict.fromkeys([n for n in names if n] + [w for w in T("composite_inventory")["warehouse"].unique() if w])) or ["Main"]
+
+
+def fg_stock(t, cid, warehouse):
+    return num(t.rows("SELECT SUM(quantity_units) AS q FROM composite_inventory WHERE composite_id = :c AND warehouse = :w", c=int(cid), w=warehouse)[0]["q"])
+
+
+def save_product(cid, d, liters, comps):
+    d = {**d, "name": d["name"].strip(), "beer_liters_per_unit": liters}
+    if not d["name"]:
+        raise UserError("Give the product a name.")
+    if not d["recipe_id"]:
+        raise UserError("Choose the beer in this product.")
+    if liters <= 0:
+        raise UserError("Enter how many liters of beer go in one unit.")
+    with tx() as t:
+        if cid:
+            old = T("composite_products").set_index("id_composite").loc[cid, "name"]
+            t.update("composite_products", cid, d)
+            t.delete_where("composite_product_items", "composite_id", cid)
+            t.rename(old, d["name"], "composite_inventory.composite_name")
+        else:
+            cid = t.insert("composite_products", {"status": "Active", **d})
+        rows = [{"component_type": "Beer", "component_name": d["recipe_name"], "quantity": liters, "unit": "L"}] + comps
+        t.insert_many("composite_product_items", [{"composite_id": cid, **r} for r in rows])
+    return cid
+
+
+def create_order(cust, dep, day, delivery, currency, notes, lines):
+    if not cust or not dep:
+        raise UserError("Choose a customer and a warehouse.")
+    if not lines:
+        raise UserError("Add at least one product with a quantity.")
+    if delivery < day:
+        raise UserError("The delivery date is before the order date.")
+    total = sum(x["qty"] * x["price"] for x in lines)
+    with tx() as t:
+        oid = t.insert("sales_orders", {"order_date": day, "delivery_date": delivery, "customer_id": cust["id_customer"], "customer_name": cust["name"], "deposit_id": dep["id_deposit"], "deposit_name": dep["name"],
+                                        "status": "Draft", "currency": currency, "subtotal": total, "total": total, "notes": notes, "created_by": t.user})
+        no = f"SO-{day:%Y%m%d}-{int(oid):04d}"
+        t.update("sales_orders", oid, {"order_no": no})
+        t.insert_many("sales_order_items", [{"sales_order_id": oid, "product_id": x["id"], "product_name": x["name"], "quantity": x["qty"], "unit": x["unit"], "unit_price": x["price"], "line_total": x["qty"] * x["price"]} for x in lines])
+    st.session_state["order_sel"] = oid
+    return no
+
+
+def order_lines(oid):
+    """Itens do pedido, com o id do produto resolvido pelo nome quando faltar."""
+    it = T("sales_order_items")
+    it = it[it["sales_order_id"] == sid(oid)]
+    by = dict(zip(T("composite_products")["name"], T("composite_products")["id_composite"]))
+    return it.assign(product_id=[p or by.get(n, "") for p, n in zip(it["product_id"], it["product_name"])])
+
+
+def set_order(o, action):
+    """Confirma, entrega ou cancela. A entrega baixa o estoque uma vez só; cancelar uma entregue devolve."""
+    oid = o["id_sales_order"]
+    with tx() as t:
+        cur = txt(t.get("sales_orders", oid).get("status"))
+        if action == "confirm":
+            if cur != "Draft":
+                raise UserError(f"This order is already {cur.lower()}.")
+            t.update("sales_orders", oid, {"status": "Confirmed", "confirmed_date": today()})
+            return
+        lines = order_lines(oid)
+        if lines["product_id"].eq("").any():
+            raise UserError("These products no longer exist in Products: " + ", ".join(lines.loc[lines["product_id"] == "", "product_name"]))
+        need_ = lines.groupby(["product_id", "product_name"])["quantity"].sum()
+        base = {"warehouse": o["deposit_name"], "movement_date": today(), "currency": o["currency"], "sales_order_id": oid, "notes": f"Order {o['order_no'] or oid}"}
+        if action == "fulfill":
+            if cur not in {"Draft", "Confirmed"}:
+                raise UserError(f"This order is already {cur.lower()}.")
+            short = [f"{n}: need {fmt(q)}, have {fmt(fg_stock(t, p, o['deposit_name']))}" for (p, n), q in need_.items() if fg_stock(t, p, o["deposit_name"]) + 1e-9 < q]
+            if short:
+                raise UserError(f"Not enough stock in {o['deposit_name']}. " + "; ".join(short) + ".")
+            t.insert_many("composite_inventory", [{**base, "composite_id": p, "composite_name": n, "quantity_units": -q, "reason": "Order Fulfillment"} for (p, n), q in need_.items()])
+            t.update("sales_orders", oid, {"status": "Fulfilled", "fulfilled_date": today()})
+        elif action == "cancel":
+            if cur == "Cancelled":
+                raise UserError("This order is already cancelled.")
+            if cur == "Fulfilled":
+                t.insert_many("composite_inventory", [{**base, "composite_id": p, "composite_name": n, "quantity_units": q, "reason": "Order Cancelled"} for (p, n), q in need_.items()])
+            t.update("sales_orders", oid, {"status": "Cancelled", "fulfilled_date": None})
+
+
+# ---------- Backup ----------
+def export_xlsx():
+    """Todas as tabelas em um Excel. O mesmo arquivo serve para restaurar."""
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buf,
-        pagesize=A4,
-        leftMargin=18*mm,
-        rightMargin=18*mm,
-        topMargin=22*mm,
-        bottomMargin=16*mm
-    )
-
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "Title",
-        parent=styles["Heading1"],
-        fontName="Helvetica-Bold",
-        fontSize=16,
-        leading=18,
-        spaceAfter=6
-    )
-    beer_title_style = ParagraphStyle(
-        "BeerTitle",
-        parent=styles["Heading1"],
-        fontName="Helvetica-Bold",
-        fontSize=20,
-        leading=24,
-        spaceAfter=2
-    )
-    subtitle_style = ParagraphStyle(
-        "Subtitle",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=11,
-        leading=14,
-        textColor=colors.grey,
-        spaceAfter=10
-    )
-    h2 = ParagraphStyle(
-        "H2",
-        parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
-        fontSize=11,
-        leading=14,
-        spaceBefore=10,
-        spaceAfter=6
-    )
-    small = ParagraphStyle(
-        "Small",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=10.5
-    )
-    small_grey = ParagraphStyle(
-        "SmallGrey",
-        parent=small,
-        textColor=colors.grey
-    )
-    normal = ParagraphStyle(
-        "NormalTight",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=9.5,
-        leading=12
-    )
-
-    # Batch code (fallback to Batch ID)
-    batch_code_txt = str(b.get('batch_code') or batch_id)
-
-    logo_path = _find_logo_path()
-    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    def _on_page(canvas, _doc):
-        canvas.saveState()
-
-        # Header line + logo
-        y_top = A4[1] - 12*mm
-        x_left = _doc.leftMargin
-        x_right = A4[0] - _doc.rightMargin
-
-        logo_w = 0
-        if logo_path:
-            try:
-                # Keep a fixed height, preserve aspect ratio
-                img_h = 10*mm
-                # reportlab needs actual image dimensions to compute ratio; try to use RLImage helper
-                tmp = RLImage(logo_path)
-                iw, ih = tmp.imageWidth, tmp.imageHeight
-                if ih and iw:
-                    img_w = img_h * (iw/ih)
-                else:
-                    img_w = 24*mm
-                canvas.drawImage(logo_path, x_left, y_top - img_h + 1*mm, width=img_w, height=img_h, mask='auto')
-                logo_w = img_w + 4*mm
-            except Exception:
-                logo_w = 0
-
-        canvas.setFont("Helvetica-Bold", 12)
-        canvas.drawString(x_left + logo_w, y_top - 3*mm, f"Production Report — Batch #{batch_id} - ({batch_code_txt})")
-
-        canvas.setFont("Helvetica", 8)
-        canvas.drawRightString(x_right, y_top - 3*mm, f"Generated: {generated_at}")
-
-        # Footer
-        canvas.setStrokeColor(colors.lightgrey)
-        canvas.setLineWidth(0.5)
-        canvas.line(x_left, 12*mm, x_right, 12*mm)
-        canvas.setFillColor(colors.grey)
-
-        # Signature + confidentiality (left)
-        canvas.setFont("Helvetica", 7.5)
-        t = canvas.beginText(x_left, 9*mm)
-        t.textLine("Schouskjelleren — Brewing & Production Software | Made by Joao Alberto Kolling")
-        t.textLine("CONFIDENTIAL: This document contains proprietary production data. For internal use only. Do not distribute without authorization.")
-        canvas.drawText(t)
-
-        # Page number (right)
-        canvas.setFont("Helvetica", 8)
-        canvas.drawRightString(x_right, 9*mm, f"Page {_doc.page}")
-        canvas.restoreState()
-
-    story = []
-    story.append(Spacer(1, 8*mm))
-
-    # Overview block
-    # Title block: keep the report title in the header; make the beer name prominent in the body
-    rec_name = _safe(b.get('recipe_name',''))
-    if rec_name:
-        story.append(Paragraph(f"<b>{rec_name}</b>", beer_title_style))
-    story.append(Paragraph(f"Batch #{batch_id} — Batch code: {batch_code_txt}", subtitle_style))
-
-
-    # Build a 2x4 grid (label/value pairs)
-    brewery = _first_nonempty(b.get('brewery_name'), b.get('brewery_id'))
-    # System: use the brewhouse/site where the current vessel is registered (equipment.brewery_id -> breweries.name)
-    system = _first_nonempty(b.get('brewhouse'), b.get('system'))
-    try:
-        eq = data2.get('equipment', pd.DataFrame())
-        br = data2.get('breweries', pd.DataFrame())
-        vname = _safe(vessel).strip().lower()
-        if vname and eq is not None and not eq.empty:
-            ncol = _col(eq, 'name')
-            bidcol = _col(eq, 'brewery_id')
-            if ncol and bidcol:
-                mm_eq = eq[eq[ncol].astype(str).str.strip().str.lower() == vname]
-                if not mm_eq.empty:
-                    vessel_brewery_id = str(mm_eq.iloc[0][bidcol])
-                    if br is not None and not br.empty:
-                        idcol = _col(br, 'id_brewery', 'brewery_id', 'id')
-                        namecol = _col(br, 'name')
-                        if idcol and namecol:
-                            mm_br = br[br[idcol].astype(str) == vessel_brewery_id]
-                            if not mm_br.empty:
-                                system = mm_br.iloc[0][namecol]
-    except Exception:
-        pass
-
-    left_pairs = [
-        ("Batch code", _safe(batch_code_txt)),
-        ("Brewery", _safe(brewery)),
-        ("System", _safe(system)),
-        ("Planned", f"{_safe(planned_date)}" if planned_date else "")
-    ]
-    right_pairs = [
-        ("Brew day", f"{_fmt_num(brewed_vol)} L • OG {_fmt_num(og)}°P • Eff {_fmt_num(eff)}%" if any([brewed_vol, og, eff]) else ""),
-        ("Stage / Status", f"{_safe(stage)} / {_safe(status)}" if stage or status else ""),
-        ("Vessel", _safe(vessel)),
-        ("Created by", _safe(b.get("created_by")))
-    ]
-
-    def _pair_row(p1, p2):
-        return [
-            Paragraph(f"<font color='#{'666666'}'>{p1[0]}</font>", small_grey),
-            Paragraph(_safe(p1[1]) or "—", normal),
-            Paragraph(f"<font color='#{'666666'}'>{p2[0]}</font>", small_grey),
-            Paragraph(_safe(p2[1]) or "—", normal),
-        ]
-
-    overview_table = Table(
-        [_pair_row(left_pairs[i], right_pairs[i]) for i in range(4)],
-        colWidths=[26*mm, 60*mm, 26*mm, 60*mm]
-    )
-    overview_table.setStyle(TableStyle([
-        ("VALIGN", (0,0), (-1,-1), "TOP"),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 6),
-        ("TOPPADDING", (0,0), (-1,-1), 3),
-        ("LINEBELOW", (0,0), (-1,-1), 0.25, colors.lightgrey),
-        ("LEFTPADDING", (0,0), (-1,-1), 0),
-        ("RIGHTPADDING", (0,0), (-1,-1), 0),
-    ]))
-    story.append(overview_table)
-
-    # KPI cards row
-    def _kpi_cell(label, value):
-        v = _safe(value) if _safe(value) else "—"
-        return Paragraph(f"<font size='8' color='#666666'>{label}</font><br/><font size='12'><b>{v}</b></font>", styles["Normal"])
-
-    kpi_items = [
-        ("Volume", f"{_fmt_num(brewed_vol)} L" if brewed_vol else ""),
-        ("OG", f"{_fmt_num(og)}°P" if og else ""),
-        ("Efficiency", f"{_fmt_num(eff)}%" if eff else ""),
-        ("IBU", _fmt_num(ibu) if ibu else ""),
-        ("Color (EBC)", _fmt_num(color_val) if color_val else ""),
-    ]
-    kpi_table = Table([[ _kpi_cell(l, v) for (l, v) in kpi_items ]], colWidths=[(A4[0]-36*mm)/5]*5)
-    kpi_table.setStyle(TableStyle([
-        ("BACKGROUND", (0,0), (-1,-1), colors.whitesmoke),
-        ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-        ("LEFTPADDING", (0,0), (-1,-1), 8),
-        ("RIGHTPADDING", (0,0), (-1,-1), 8),
-        ("TOPPADDING", (0,0), (-1,-1), 6),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 6),
-        ("BOX", (0,0), (-1,-1), 0.5, colors.lightgrey),
-        ("INNERGRID", (0,0), (-1,-1), 0.25, colors.lightgrey),
-    ]))
-    story.append(Spacer(1, 6*mm))
-    story.append(kpi_table)
-
-    # Events
-    story.append(Paragraph("Events", h2))
-    if ev is not None and not ev.empty:
-        dtcol = _col(ev, 'event_date')
-        rows = [["Date/Time", "Event", "Move", "Notes"]]
-        for _, r in ev.iterrows():
-            d_raw = r.get(dtcol, r.get('event_date','')) if dtcol else r.get('event_date','')
-            try:
-                d_txt = pd.to_datetime(d_raw).strftime("%Y-%m-%d %H:%M")
-            except Exception:
-                d_txt = str(d_raw)[:16]
-            ev_type = _safe(r.get('event_type',''))
-            move = f"{_safe(r.get('from_vessel',''))} → {_safe(r.get('to_vessel',''))}".strip()
-            note = _safe(r.get('notes',''))
-            rows.append([d_txt, ev_type or "—", move if move != "→" else "—", note or ""])
-        t = Table(rows, colWidths=[28*mm, 34*mm, 40*mm, (A4[0]-36*mm-28*mm-34*mm-40*mm)])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0,0), (-1,0), colors.whitesmoke),
-            ("TEXTCOLOR", (0,0), (-1,0), colors.black),
-            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-            ("FONTSIZE", (0,0), (-1,0), 9),
-            ("FONTSIZE", (0,1), (-1,-1), 8.8),
-            ("VALIGN", (0,0), (-1,-1), "TOP"),
-            ("LINEBELOW", (0,0), (-1,0), 0.5, colors.lightgrey),
-            ("INNERGRID", (0,0), (-1,-1), 0.25, colors.lightgrey),
-            ("BOX", (0,0), (-1,-1), 0.5, colors.lightgrey),
-            ("LEFTPADDING", (0,0), (-1,-1), 6),
-            ("RIGHTPADDING", (0,0), (-1,-1), 6),
-            ("TOPPADDING", (0,0), (-1,-1), 4),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-        ]))
-        story.append(t)
-    else:
-        story.append(Paragraph("<i>No events logged.</i>", small_grey))
-
-    # Fermentation readings (curve)
-    # Use the same Reading events (event_type == 'Reading') and plot Gravity/Temp/Pressure over time.
-    try:
-        dtcol = _col(ev, 'event_date') if (ev is not None and not ev.empty) else None
-        etcol = _col(ev, 'event_type', 'type') if (ev is not None and not ev.empty) else None
-        mcol = _col(ev, 'meta') if (ev is not None and not ev.empty) else None
-        ncol = _col(ev, 'notes') if (ev is not None and not ev.empty) else None
-        rpdf = pd.DataFrame()
-        if ev is not None and not ev.empty and etcol:
-            rpdf = ev[ev[etcol].astype(str).str.lower() == 'reading'].copy()
-        if rpdf is not None and not rpdf.empty:
-            if dtcol and dtcol in rpdf.columns:
-                rpdf[dtcol] = pd.to_datetime(rpdf[dtcol], errors='coerce')
-                rpdf = rpdf.sort_values(dtcol)
-
-            def _safe_json(_s):
-                try:
-                    if _s is None:
-                        return {}
-                    if isinstance(_s, dict):
-                        return _s
-                    ss = str(_s)
-                    if not ss or ss.strip().lower() in {'nan', 'none'}:
-                        return {}
-                    return json.loads(ss)
-                except Exception:
-                    return {}
-
-            if mcol and mcol in rpdf.columns:
-                metas = rpdf[mcol].apply(_safe_json)
-                rpdf['Gravity (°P)'] = metas.apply(lambda d: d.get('gravity_plato') if isinstance(d, dict) else None)
-                rpdf['Temp (°C)'] = metas.apply(lambda d: d.get('temp_c') if isinstance(d, dict) else None)
-                rpdf['Pressure (bar)'] = metas.apply(lambda d: d.get('pressure_bar') if isinstance(d, dict) else None)
-                rpdf['pH'] = metas.apply(lambda d: d.get('ph') if isinstance(d, dict) else None)
-            if ncol and ncol in rpdf.columns:
-                rpdf['Notes'] = rpdf[ncol]
-            else:
-                rpdf['Notes'] = ''
-
-            story.append(Paragraph("Fermentation readings", h2))
-
-            # Chart (optional): embed only if matplotlib is available
-            if plt is not None and dtcol and dtcol in rpdf.columns:
-                try:
-                    cdf = rpdf[[dtcol, 'Gravity (°P)', 'Temp (°C)', 'Pressure (bar)']].copy()
-                    cdf = cdf.dropna(subset=[dtcol])
-                    if not cdf.empty:
-                        for cc in ('Gravity (°P)', 'Temp (°C)', 'Pressure (bar)'):
-                            if cc in cdf.columns:
-                                cdf[cc] = pd.to_numeric(cdf[cc], errors='coerce')
-
-                        fig = plt.figure(figsize=(7.2, 2.2))
-                        ax = fig.add_subplot(111)
-                        ax.plot(cdf[dtcol], cdf['Gravity (°P)'], label='Gravity (°P)')
-                        if cdf['Temp (°C)'].notna().any():
-                            ax.plot(cdf[dtcol], cdf['Temp (°C)'], label='Temp (°C)')
-                        if cdf['Pressure (bar)'].notna().any():
-                            ax.plot(cdf[dtcol], cdf['Pressure (bar)'], label='Pressure (bar)')
-                        ax.set_xlabel('Date')
-                        ax.grid(True, alpha=0.25)
-                        ax.legend(fontsize=7, loc='best')
-                        fig.autofmt_xdate(rotation=30, ha='right')
-
-                        img_buf = io.BytesIO()
-                        fig.savefig(img_buf, format='png', dpi=160, bbox_inches='tight')
-                        plt.close(fig)
-                        img_buf.seek(0)
-
-                        img = RLImage(img_buf, width=(A4[0]-36*mm), height=42*mm)
-                        story.append(img)
-                        story.append(Spacer(1, 2*mm))
-                except Exception:
-                    pass
-
-            # Table
-            rows = [["Date/Time", "Gravity (°P)", "Temp (°C)", "Pressure (bar)", "pH", "Notes"]]
-            for _, rr in rpdf.iterrows():
-                d_raw = rr.get(dtcol, '') if dtcol else ''
-                try:
-                    d_txt = pd.to_datetime(d_raw).strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    d_txt = str(d_raw)[:16]
-                rows.append([
-                    d_txt,
-                    _fmt_num(rr.get('Gravity (°P)', ''), 2),
-                    _fmt_num(rr.get('Temp (°C)', ''), 1),
-                    _fmt_num(rr.get('Pressure (bar)', ''), 2),
-                    _fmt_num(rr.get('pH', ''), 2),
-                    _safe(rr.get('Notes', '')),
-                ])
-
-            rt = Table(rows, colWidths=[28*mm, 22*mm, 20*mm, 24*mm, 14*mm, (A4[0]-36*mm-28*mm-22*mm-20*mm-24*mm-14*mm)])
-            rt.setStyle(TableStyle([
-                ("BACKGROUND", (0,0), (-1,0), colors.whitesmoke),
-                ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-                ("FONTSIZE", (0,0), (-1,0), 9),
-                ("FONTSIZE", (0,1), (-1,-1), 8.8),
-                ("VALIGN", (0,0), (-1,-1), "TOP"),
-                ("ALIGN", (1,1), (4,-1), "RIGHT"),
-                ("LINEBELOW", (0,0), (-1,0), 0.5, colors.lightgrey),
-                ("INNERGRID", (0,0), (-1,-1), 0.25, colors.lightgrey),
-                ("BOX", (0,0), (-1,-1), 0.5, colors.lightgrey),
-                ("LEFTPADDING", (0,0), (-1,-1), 6),
-                ("RIGHTPADDING", (0,0), (-1,-1), 6),
-                ("TOPPADDING", (0,0), (-1,-1), 4),
-                ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-            ]))
-            for i in range(1, len(rows)):
-                if i % 2 == 0:
-                    rt.setStyle(TableStyle([("BACKGROUND", (0,i), (-1,i), colors.Color(0.98,0.98,0.98))]))
-            story.append(rt)
-        else:
-            # Keep the section out if there are no readings
-            pass
-    except Exception:
-        pass
-
-    # Consumptions
-    story.append(Paragraph("Consumptions", h2))
-    if co is not None and not co.empty:
-        # Determine columns
-        name_col = _col(co, 'ingredient_name', 'name')
-        qty_col = _col(co, 'quantity', 'qty', 'amount')
-        unit_col = _col(co, 'unit')
-        cost_col = _col(co, 'total_cost', 'cost')
-
-        rows = [["Ingredient", "Qty", "Unit", "Ingredient Cost"]]
-        total_cost_calc = 0.0
-        for _, r in co.iterrows():
-            ing = _safe(r.get(name_col,'') if name_col else r.get('ingredient_name',''))
-            qty = r.get(qty_col,'') if qty_col else r.get('quantity','')
-            unit = _safe(r.get(unit_col,'') if unit_col else r.get('unit',''))
-            cost = r.get(cost_col,'') if cost_col else r.get('total_cost','')
-            try:
-                total_cost_calc += float(cost) if str(cost).strip() else 0.0
-            except Exception:
-                pass
-            rows.append([ing or "—", _fmt_num(qty), unit or "—", _fmt_num(cost, 2)])
-        rows.append(["", "", Paragraph("<b>Total</b>", normal), Paragraph(f"<b>{_fmt_num(total_cost_calc, 2)}</b>", normal)])
-
-        t = Table(rows, colWidths=[78*mm, 22*mm, 18*mm, (A4[0]-36*mm-78*mm-22*mm-18*mm)])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0,0), (-1,0), colors.whitesmoke),
-            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-            ("FONTSIZE", (0,0), (-1,0), 9),
-            ("FONTSIZE", (0,1), (-1,-2), 8.8),
-            ("ALIGN", (1,1), (1,-1), "RIGHT"),
-            ("ALIGN", (3,1), (3,-1), "RIGHT"),
-            ("VALIGN", (0,0), (-1,-1), "TOP"),
-            ("LINEBELOW", (0,0), (-1,0), 0.5, colors.lightgrey),
-            ("INNERGRID", (0,0), (-1,-1), 0.25, colors.lightgrey),
-            ("BOX", (0,0), (-1,-1), 0.5, colors.lightgrey),
-            ("LEFTPADDING", (0,0), (-1,-1), 6),
-            ("RIGHTPADDING", (0,0), (-1,-1), 6),
-            ("TOPPADDING", (0,0), (-1,-1), 4),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-        ]))
-        # Zebra striping
-        for i in range(1, len(rows)-1):
-            if i % 2 == 0:
-                t.setStyle(TableStyle([("BACKGROUND", (0,i), (-1,i), colors.Color(0.98,0.98,0.98))]))
-        story.append(t)
-    else:
-        story.append(Paragraph("<i>No consumptions logged.</i>", small_grey))
-
-    # Kegging
-    story.append(Paragraph("Kegging", h2))
-    if kg is not None and not kg.empty:
-        rows = [["Units", "Unit", "Beer used (L)", "Warehouse", "SKU"]]
-        for _, r in kg.iterrows():
-            rows.append([
-                _safe(r.get('units_produced','')) or "—",
-                _safe(r.get('output_unit','')) or "—",
-                _fmt_num(r.get('beer_volume_l',''), 2) or "—",
-                _safe(r.get('warehouse','')) or "—",
-                _safe(r.get('composite_name','')) or "—"
-            ])
-        t = Table(rows, colWidths=[18*mm, 18*mm, 26*mm, 38*mm, (A4[0]-36*mm-18*mm-18*mm-26*mm-38*mm)])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0,0), (-1,0), colors.whitesmoke),
-            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-            ("FONTSIZE", (0,0), (-1,0), 9),
-            ("FONTSIZE", (0,1), (-1,-1), 8.8),
-            ("ALIGN", (0,1), (2,-1), "RIGHT"),
-            ("VALIGN", (0,0), (-1,-1), "TOP"),
-            ("LINEBELOW", (0,0), (-1,0), 0.5, colors.lightgrey),
-            ("INNERGRID", (0,0), (-1,-1), 0.25, colors.lightgrey),
-            ("BOX", (0,0), (-1,-1), 0.5, colors.lightgrey),
-            ("LEFTPADDING", (0,0), (-1,-1), 6),
-            ("RIGHTPADDING", (0,0), (-1,-1), 6),
-            ("TOPPADDING", (0,0), (-1,-1), 4),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-        ]))
-        story.append(t)
-    else:
-        story.append(Paragraph("<i>No kegging runs logged.</i>", small_grey))
-
-    # Build
-    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    bad = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for t, df in db().load(*DATA_TABLES).items():
+            out = df[[c for c in df.columns if c in db().cols[t] or c == PK[t]]].copy()
+            for c in out.columns:
+                if out[c].dtype == object or str(out[c].dtype) in {"str", "string"}:
+                    out[c] = [bad.sub("", str(v)) if txt(v) else None for v in out[c]]
+            out.to_excel(w, sheet_name=t[:31], index=False)
+            for row in w.sheets[t[:31]].iter_rows(min_row=2):
+                for cell in row:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"  # texto que começa com "=" não vira fórmula
     return buf.getvalue()
 
-def check_supplier_usage(supplier_name):
-    """Verifica se um fornecedor tem compras associadas"""
-    # Support both legacy purchases and the new purchase-by-order model
-    result = query_to_df(
-        """SELECT
-               (SELECT COUNT(*) FROM purchases WHERE supplier = :supplier_name) +
-               (SELECT COUNT(*) FROM purchase_orders WHERE supplier = :supplier_name)
-               AS count""",
-        {"supplier_name": supplier_name},
-    )
-    return (not result.empty) and (result.iloc[0]["count"] > 0)
 
-def release_vessel(vessel_name: str) -> bool:
-    """Manually release a vessel, clearing it from any batch."""
-    require_admin_action()
-    
-    if not vessel_name or batches_df is None or batches_df.empty or not b_id_col or not b_vessel_col:
-        return False
-    
-    vessel_name = str(vessel_name).strip()
-    
-    # Find all batches currently using this vessel
-    affected_batches = []
-    for _, r in batches_df.iterrows():
-        batch_vessel = str(r.get(b_vessel_col) or '').strip()
-        if batch_vessel == vessel_name:
-            batch_status = str(r.get(b_status_col) or '').strip().lower()
-            # Only auto-release if batch is completed/cancelled
-            if batch_status in {'completed', 'cancelled', 'canceled'}:
-                affected_batches.append(int(r.get(b_id_col)))
-    
-    # Clear vessel from affected batches
-    for batch_id in affected_batches:
-        update_data('production_batches', 
-                   {'current_vessel': ''}, 
-                   f"{b_id_col} = :id", 
-                   {'id': batch_id})
-    
-    return True
-
-# -----------------------------
-# UI CONFIG
-# -----------------------------
-# Optional admin login (default: guest visualization mode)
-auth_sidebar()
+def store_backup(content, name, note):
+    with tx() as t:
+        return t.insert("admin_backups", {"filename": name, "uploaded_at": now(), "uploaded_by": t.user, "note": note, "content": content})
 
 
-# Estilos CSS
-st.markdown("""
-<style>
-.section-box {
-    background: #FFFFFF10;
-    padding: 1.5rem;
-    border-radius: 12px;
-    border: 1px solid #ffffff22;
-    margin-bottom: 1.5rem;
-}
-.tank-card {
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    color: white;
-    padding: 1rem;
-    border-radius: 10px;
-    margin-bottom: 1rem;
-    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-}
-.equipment-card {
-    background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-    color: white;
-    padding: 1rem;
-    border-radius: 10px;
-    margin-bottom: 1rem;
-}
-.brewery-card {
-    background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
-    color: white;
-    padding: 1rem;
-    border-radius: 10px;
-    margin-bottom: 1rem;
-}
-.status-badge {
-    display: inline-block;
-    padding: 0.25rem 0.75rem;
-    border-radius: 20px;
-    font-size: 0.8rem;
-    font-weight: bold;
-    margin-right: 0.5rem;
-}
-.status-empty { background-color: #10b981; color: white; }
-.status-in-use { background-color: #3b82f6; color: white; }
-.status-cleaning { background-color: #f59e0b; color: white; }
-.status-maintenance { background-color: #ef4444; color: white; }
-.status-ready { background-color: #8b5cf6; color: white; }
-.status-active { background-color: #10b981; color: white; }
-.status-inactive { background-color: #6b7280; color: white; }
-.alert-box {
-    background-color: #fff3cd;
-    border: 1px solid #ffeaa7;
-    border-radius: 8px;
-    padding: 1rem;
-    margin-bottom: 0.5rem;
-}
-.alert-critical {
-    background-color: #f8d7da;
-    border: 1px solid #f5c6cb;
-}
-.alert-warning {
-    background-color: #fff3cd;
-    border: 1px solid #ffeaa7;
-}
-.alert-info {
-    background-color: #d1ecf1;
-    border: 1px solid #bee5eb;
-}
-.calendar-day {
-    border: 1px solid #e0e0e0;
-    padding: 0.5rem;
-    height: 100px;
-    overflow-y: auto;
-    transition: border-color 120ms ease, box-shadow 120ms ease, transform 120ms ease;
-}
-.calendar-day:hover {
-    border-color: #bdbdbd;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.08);
-    transform: translateY(-1px);
-}
-.calendar-day.selected {
-    border: 2px solid #111827;
-    background-color: #f3f4f6;
-}
-.calendar-day.today {
-    background-color: #e3f2fd;
-    border: 2px solid #2196f3;
-}
-.calendar-day.today.selected {
-    border: 2px solid #111827;
-}
-.calendar-day.weekend {
-    background-color: #f8f9fa !important;
-}
-.calendar-day.weekend.today {
-    background-color: #e3f2fd !important;
-    border: 2px solid #2196f3 !important;
-}
-a.calendar-day-link {
-    text-decoration: none;
-    color: inherit;
-    display: block;
-    height: 100%;
-}
-.calendar-event {
-    background-color: #4caf50;
-    color: white;
-    padding: 2px 5px;
-    border-radius: 3px;
-    font-size: 0.8rem;
-    margin-bottom: 2px;
-    transition: transform 120ms ease, filter 120ms ease, box-shadow 120ms ease;
-    cursor: pointer;
-}
-.calendar-event:hover {
-    transform: scale(1.04);
-    filter: brightness(1.05);
-    box-shadow: 0 4px 10px rgba(0,0,0,0.15);
-}
-.calendar-selected-panel {
-    border: 1px solid #e5e7eb;
-    border-radius: 12px;
-    padding: 0.75rem 1rem;
-    background: #ffffff;
-    margin-top: 0.75rem;
-}
-.calendar-selected-title {
-    font-weight: 700;
-    margin-bottom: 0.5rem;
-}
-.delete-confirmation {
-    background-color: #fee;
-    border: 2px solid #f99;
-    border-radius: 8px;
-    padding: 1rem;
-    margin: 1rem 0;
-}
-.delete-btn {
-    background-color: #ff4444 !important;
-    color: white !important;
-    border: 1px solid #cc0000 !important;
-}
-.delete-btn:hover {
-    background-color: #cc0000 !important;
-    color: white !important;
-}
-</style>
-""", unsafe_allow_html=True)
+def restore_xlsx(content, name):
+    """Substitui as tabelas presentes no arquivo. Salva antes uma cópia do estado atual."""
+    try:
+        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, dtype=object)
+    except Exception as e:
+        raise UserError("This file is not a readable Excel workbook.") from e
+    known = {t[:31]: t for t in DATA_TABLES}
+    use = {known[s]: df for s, df in sheets.items() if s in known}
+    if not use:
+        raise UserError("No sheet in this file matches a table of the app. Use a file created by Export.")
+    d = db()
+    store_backup(export_xlsx(), f"before_restore_{now():%Y%m%d_%H%M}.xlsx", f"Automatic copy made before restoring {name}")
+    done = {}
+    with tx() as t:
+        for tb, df in use.items():
+            t.touched.add(tb)
+            pk = d.pk[tb]
+            if pk not in df and PK[tb] in df:
+                df = df.rename(columns={PK[tb]: pk})
+            cols = [c for c in df.columns if c in d.cols[tb]]
+            rows = [{c: d.value(tb, c, v) for c, v in zip(cols, r)} for r in df[cols].itertuples(index=False, name=None)]
+            t.c.execute(text(f"DELETE FROM {tb}"))
+            if rows:
+                t.c.execute(text(f"INSERT INTO {tb} ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})"), rows)
+            if d.pg and t.c.execute(text("SELECT pg_get_serial_sequence(:t, :c)"), {"t": tb, "c": pk}).scalar():
+                t.c.execute(text(f"SELECT setval(pg_get_serial_sequence('{tb}', '{pk}'), COALESCE((SELECT MAX({pk}) FROM {tb}), 0) + 1, false)"))
+            done[tb] = len(rows)
+    return done
 
 
+# ---------- PDF ----------
+def _pdf(title, right, build, confidential=False):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-@st.cache_resource(show_spinner=False)
-def ensure_db_initialized() -> bool:
-    """Run schema creation/migrations once per process for speed."""
-    init_database()
-    return True
-# -----------------------------
-# INICIALIZAÇÃO
-# -----------------------------
-# Inicializar banco de dados (cria tabelas se não existirem)
-ensure_db_initialized()
+    ink, grey, line = colors.HexColor("#16242B"), colors.HexColor("#5B6B73"), colors.HexColor("#D5DCE0")
+    P = {"n": ParagraphStyle("n", fontName="Helvetica", fontSize=9, leading=12, textColor=ink), "b": ParagraphStyle("b", fontName="Helvetica-Bold", fontSize=9, leading=12, textColor=ink),
+         "h": ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=11.5, leading=15, textColor=ink, spaceBefore=12, spaceAfter=5), "g": ParagraphStyle("g", fontName="Helvetica", fontSize=8, leading=11, textColor=grey),
+         "t": ParagraphStyle("t", fontName="Helvetica-Bold", fontSize=20, leading=25, textColor=ink), "r": ParagraphStyle("r", fontName="Helvetica", fontSize=9, leading=12, alignment=2, textColor=ink)}
 
-# Carregar dados do banco
-data = get_all_data()
+    def safe(v):
+        # Helvetica só cobre o alfabeto ocidental
+        return html.escape(str(v)).replace("→", "to").encode("cp1252", "replace").decode("cp1252").replace("\n", "<br/>")
 
-# Inicializar session_state
-if 'delete_confirmation' not in st.session_state:
-    st.session_state.delete_confirmation = {"type": None, "id": None, "name": None}
+    def p(v, s="n"):
+        return Paragraph(safe(v), P[s])
 
-if 'ingredient_rows' not in st.session_state:
-    st.session_state.ingredient_rows = 1
+    W = A4[0] - 36 * mm
 
-if 'recipe_ingredient_count' not in st.session_state:
-    st.session_state.recipe_ingredient_count = 1
+    def table(head, rows, widths, nums=(), total=None):
+        body = [[p(h, "b") if i not in nums else Paragraph(f"<b>{safe(h)}</b>", P["r"]) for i, h in enumerate(head)]]
+        body += [[p(c, "r" if i in nums else "n") for i, c in enumerate(r)] for r in rows]
+        if total:
+            body.append([Paragraph(f"<b>{safe(c)}</b>", P["r" if i in nums else "n"]) for i, c in enumerate(total)])
+        tb = Table(body, colWidths=[W * x / sum(widths) for x in widths], repeatRows=1)
+        tb.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, ink), ("LINEBELOW", (0, 1), (-1, -1), 0.3, line), ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]))
+        return tb
 
-if 'edit_equipment' not in st.session_state:
-    st.session_state.edit_equipment = None
+    logo = logo_path()
 
-if 'edit_supplier' not in st.session_state:
-    st.session_state.edit_supplier = None
-
-if 'edit_event' not in st.session_state:
-    st.session_state.edit_event = None
-
-if 'recipe_to_brew' not in st.session_state:
-    st.session_state.recipe_to_brew = None
-
-if 'edit_recipe' not in st.session_state:
-    st.session_state.edit_recipe = None
-
-if 'delete_recipe' not in st.session_state:
-    st.session_state.delete_recipe = None
-
-if 'update_batch' not in st.session_state:
-    st.session_state.update_batch = None
-
-if 'transfer_source' not in st.session_state:
-    st.session_state.transfer_source = None
-
-if 'selected_brewery' not in st.session_state:
-    st.session_state.selected_brewery = None
-
-# -----------------------------
-# SIDEBAR
-# -----------------------------
-st.sidebar.title("📘 Brewery Manager")
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("📤 Export")
-if st.sidebar.button("📥 Export to Excel (XLSX)", use_container_width=True):
-    output = export_to_excel()
-    
-    st.sidebar.download_button(
-        label="📥 Download Excel (XLSX)",
-        data=output,
-        file_name="brewery_backup.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
-
-# Reset database
-st.sidebar.markdown("---")
-
-def get_alerts():
-    alerts = []
-    
-    # Verificar estoque baixo
-    ingredients_df = data.get('ingredients', pd.DataFrame())
-    if not ingredients_df.empty:
-        if "low_stock_threshold" in ingredients_df.columns:
-            low_stock = ingredients_df[ingredients_df["stock"] < ingredients_df["low_stock_threshold"]]
-        else:
-            low_stock = ingredients_df[ingredients_df["stock"] < 10]
-        
-        for _, item in low_stock.iterrows():
-            alerts.append({
-                "type": "critical",
-                "title": "⚠️ Low Stock Alert",
-                "message": f"{item['name']} is below threshold: {item['stock']} {item['unit']}",
-                "time": datetime.now().strftime("%H:%M")
-            })
-    
-    # (Dashboard) cleaning alerts disabled (user cleans tanks after use)
-    
-    # Verificar ordens agendadas para hoje
-    orders_df = data.get('production_orders', pd.DataFrame())
-    if not orders_df.empty:
-        today = datetime.now().date()
-        scheduled_today = orders_df[
-            (orders_df["status"] == "Scheduled") &
-            (orders_df["scheduled_date"].notna())
-        ].copy()
-        
-        if "scheduled_date" in scheduled_today.columns:
-            scheduled_today["scheduled_date"] = pd.to_datetime(scheduled_today["scheduled_date"])
-            scheduled_today_today = scheduled_today[scheduled_today["scheduled_date"].dt.date == today]
-            
-            for _, order in scheduled_today_today.iterrows():
-                alerts.append({
-                    "type": "info",
-                    "title": "🏭 Production Scheduled Today",
-                    "message": f"Order #{order['id_order']}: {order.get('recipe_name', 'Unknown')}",
-                    "time": order["scheduled_date"].strftime("%H:%M") if pd.notna(order["scheduled_date"]) else ""
-                })
-    
-    return alerts
-
-# -----------------------------
-# HANDLERS DE CONFIRMAÇÃO DE DELETE
-# -----------------------------
-def handle_delete_confirmation():
-    """Lida com confirmações de delete"""
-    delete_type = st.session_state.delete_confirmation["type"]
-    delete_id = st.session_state.delete_confirmation["id"]
-    delete_name = st.session_state.delete_confirmation["name"]
-    
-    if delete_type == "ingredient":
-        st.markdown(f"""
-        <div class="delete-confirmation">
-            <h3>⚠️ Confirm Ingredient Deletion</h3>
-            <p>Are you sure you want to delete <strong>'{delete_name}'</strong>?</p>
-            <p>This action cannot be undone.</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-    elif delete_type == "supplier":
-        st.markdown(f"""
-        <div class="delete-confirmation">
-            <h3>⚠️ Confirm Supplier Deletion</h3>
-            <p>Are you sure you want to delete <strong>'{delete_name}'</strong>?</p>
-            <p>This supplier will be removed from the system.</p>
-        </div>
-        """, unsafe_allow_html=True)
-    elif delete_type == "brewery":
-        st.markdown(f"""
-        <div class="delete-confirmation">
-            <h3>⚠️ Confirm Brewery Deletion</h3>
-            <p>Are you sure you want to delete <strong>'{delete_name}'</strong>?</p>
-            <p>This will also delete all equipment associated with this brewery.</p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    elif delete_type == "recipe":
-        st.markdown(f"""
-        <div class=\"delete-confirmation\">
-            <h3>⚠️ Confirm Recipe Deletion</h3>
-            <p>Are you sure you want to delete <strong>'{delete_name}'</strong>?</p>
-            <p>This will also delete all ingredient lines for this recipe.</p>
-            <p>This action cannot be undone.</p>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    col_confirm1, col_confirm2, col_confirm3 = st.columns([1, 1, 2])
-    with col_confirm1:
-        if st.button("✅ Yes, Delete", type="primary", use_container_width=True):
-            if delete_type == "ingredient":
-                # Verificar se o ingrediente está em uso
-                if check_ingredient_usage(delete_id):
-                    st.error("Failed to delete ingredient. It may be used in recipes.")
-                else:
-                    # Ingredients table PK varies across schemas (id / id_ingredient / ingredient_id)
-                    engine = get_engine()
-                    dialect = engine.dialect.name.lower()
-                    ing_cols = get_table_columns_cached('ingredients', dialect) or []
-
-                    def _first_existing_ci(cols, candidates):
-                        s = set([c.lower() for c in cols])
-                        for cand in candidates:
-                            if cand.lower() in s:
-                                # return the actual-cased column name from cols
-                                for c in cols:
-                                    if c.lower() == cand.lower():
-                                        return c
-                                return cand
-                        return None
-
-                    ing_id_col = _first_existing_ci(ing_cols, ['id', 'id_ingredient', 'ingredient_id']) or 'id'
-
-                    try:
-                        delete_data("ingredients", f"{ing_id_col} = :rid", {"rid": delete_id})
-                    except Exception:
-                        # try string comparison if types mismatch
-                        delete_data("ingredients", f"CAST({ing_id_col} AS TEXT) = :rid", {"rid": str(delete_id)})
-
-                    st.success(f"Ingredient '{delete_name}' deleted successfully!")
-            
-            elif delete_type == "supplier":
-                # Verificar se há compras associadas
-                if check_supplier_usage(delete_name):
-                    st.error("Failed to delete supplier. It may have associated purchases.")
-                else:
-                    delete_data("suppliers", "id_supplier = :id_supplier", {"id_supplier": delete_id})
-                    st.success(f"Supplier '{delete_name}' deleted successfully!")
-            
-            elif delete_type == "brewery":
-                # Deletar equipamentos associados primeiro
-                delete_data("equipment", "brewery_id = :brewery_id", {"brewery_id": delete_id})
-                delete_data("breweries", "id_brewery = :id_brewery", {"id_brewery": delete_id})
-                st.success(f"Brewery '{delete_name}' deleted successfully!")
-            
-            # Clear confirmação
-            elif delete_type == "recipe":
-                # Delete recipe items first, then the recipe itself (handle schema variations)
-                engine = get_engine()
-                dialect = engine.dialect.name.lower()
-
-                recipes_cols = get_table_columns_cached('recipes', dialect) or []
-                recipe_items_cols = get_table_columns_cached('recipe_items', dialect) or []
-
-                def _first_existing(cols, candidates):
-                    s = set([c.lower() for c in cols])
-                    for cand in candidates:
-                        if cand.lower() in s:
-                            return cand
-                    return None
-
-                recipes_id_col = _first_existing(recipes_cols, ['id_recipe', 'id_receipt', 'id'])
-                items_fk_col = _first_existing(recipe_items_cols, ['recipe_id', 'id_recipe', 'id_receipt'])
-
-                # Fallbacks if schema cache couldn't see columns
-                if not recipes_id_col:
-                    recipes_id_col = 'id_recipe'
-                if not items_fk_col:
-                    items_fk_col = 'recipe_id'
-
-                # Delete lines
-                try:
-                    delete_data('recipe_items', f"{items_fk_col} = :rid", {'rid': delete_id})
-                except Exception:
-                    # try string comparison if types mismatch
-                    delete_data('recipe_items', f"CAST({items_fk_col} AS TEXT) = :rid", {'rid': str(delete_id)})
-
-                # Delete recipe
-                try:
-                    delete_data('recipes', f"{recipes_id_col} = :rid", {'rid': delete_id})
-                except Exception:
-                    delete_data('recipes', f"CAST({recipes_id_col} AS TEXT) = :rid", {'rid': str(delete_id)})
-
-                st.success(f"Recipe '{delete_name}' deleted successfully!")
-
-            st.session_state.delete_confirmation = {"type": None, "id": None, "name": None}
-            data = get_all_data()
-            st.rerun()
-    
-    with col_confirm2:
-        if st.button("❌ Cancel", use_container_width=True):
-            st.session_state.delete_confirmation = {"type": None, "id": None, "name": None}
-            st.rerun()
-
-# Verificar se há confirmação pendente
-if st.session_state.delete_confirmation["type"] in ["ingredient", "supplier", "brewery", "recipe"]:
-    handle_delete_confirmation()
-
-
-# -----------------------------
-# Reset de estado ao trocar de aba (página)
-# -----------------------------
-# O Streamlit mantém st.session_state entre reruns. Isso é útil, mas aqui queremos
-# que o estado de edição/formulários NÃO fique preso quando o usuário navega.
-# Então, sempre que a página muda, apagamos as chaves não essenciais.
-_PERSISTENT_SESSION_KEYS = {
-    # auth
-    "logged_in", "auth_user", "auth_name", "auth_role", "visualization_mode",
-    # navegação
-    "page", "_last_page",
-}
-
-def _reset_non_persistent_state():
-    for k in list(st.session_state.keys()):
-        if k not in _PERSISTENT_SESSION_KEYS:
+    def page(c, doc):
+        c.saveState()
+        x, y = 18 * mm, A4[1] - 14 * mm
+        if logo:
             try:
-                del st.session_state[k]
+                im = Image(logo)
+                w = 9 * mm * im.imageWidth / im.imageHeight
+                c.drawImage(logo, x, y - 3.5 * mm, width=w, height=9 * mm, mask="auto")
+                x += w + 4 * mm
             except Exception:
                 pass
+        c.setFillColor(ink)
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(x, y, title.encode("cp1252", "replace").decode("cp1252"))
+        c.setFont("Helvetica", 8)
+        c.setFillColor(grey)
+        c.drawRightString(A4[0] - 18 * mm, y, right)
+        c.drawRightString(A4[0] - 18 * mm, 9 * mm, f"Page {doc.page}")
+        if confidential:
+            c.setFont("Helvetica", 7)
+            c.drawString(18 * mm, 11 * mm, "Schouskjelleren Brewing & Production Software, made by Joao Alberto Kolling")
+            c.drawString(18 * mm, 8 * mm, "CONFIDENTIAL: proprietary production data. Internal use only. Do not distribute without authorization.")
+        c.restoreState()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=24 * mm, bottomMargin=18 * mm, title=title)
+    doc.build(build(p, table, Spacer, Image, W, mm), onFirstPage=page, onLaterPages=page)
+    return buf.getvalue()
 
 
-def _on_page_change():
-    prev = st.session_state.get("_last_page")
-    cur = st.session_state.get("page")
-    # Só limpa quando realmente mudou
-    if prev is not None and cur != prev:
-        _reset_non_persistent_state()
-    st.session_state["_last_page"] = cur
+def order_pdf(o):
+    lines = order_lines(o["id_sales_order"])
+    c = T("customers").set_index("id_customer")
+    c = c.loc[o["customer_id"]].to_dict() if o["customer_id"] in c.index else {}
+    cur = o["currency"] or CUR
+
+    def build(p, table, Spacer, Image, W, mm):
+        out = [p(o["order_no"] or f"Order #{o['id_sales_order']}", "t"), p(f"Status: {o['status']}. Ordered {day(o['order_date'])}, delivery {day(o['delivery_date'])}.", "g"), p("Customer", "h"), p(o["customer_name"] or c.get("name", ""), "b")]
+        for k, lab in (("org_no", "Org. no. "), ("delivery_address", ""), ("email", ""), ("phone", "")):
+            if c.get(k):
+                out.append(p(lab + c[k]))
+        out += [p("Dispatched from", "h"), p(o["deposit_name"]), p("Items", "h"),
+                table(["Product", "Qty", "Unit", f"Unit price ({cur})", f"Total ({cur})"], [[r["product_name"], fmt(r["quantity"]), r["unit"], fmt(r["unit_price"], 2), fmt(r["line_total"], 2)] for r in lines.to_dict("records")],
+                      [6, 1.2, 1.2, 2, 2], nums=(1, 3, 4), total=["Total", "", "", "", fmt(num(o["total"], lines["line_total"].sum()), 2)])]
+        if o["notes"]:
+            out += [p("Notes", "h"), p(o["notes"])]
+        return out
+    return _pdf("Order confirmation", f"Generated {now():%Y-%m-%d %H:%M}", build)
 
 
+def batch_pdf(bid):
+    b = batches().set_index("id_batch", drop=False).loc[bid].to_dict()
+    rec = T("recipes").set_index("id_recipe")
+    rec = rec.loc[b["recipe_id"]].to_dict() if b["recipe_id"] in rec.index else {}
+    names = dict(zip(T("breweries")["id_brewery"], T("breweries")["name"]))
+    ev, rd, cons, keg = batch_events(bid), readings(bid), T("production_consumptions"), T("production_keg_runs")
+    cons, keg = cons[cons["batch_id"] == bid], keg[keg["batch_id"] == bid]
 
-def _find_logo_path():
-    """Return path to a project logo image if present, else None.
+    def build(p, table, Spacer, Image, W, mm):
+        fg = rd["gravity"].dropna()
+        facts = [("Brewery", names.get(b["brewery_id"], b["brewery_id"])), ("System", b["brewhouse"]), ("Planned", day(b["planned_date"])), ("Finished", day(b["finished_date"])), ("Status", f"{b['stage_name']} / {b['status']}"), ("Vessel", b["current_vessel"]),
+                 ("Brewed", f"{fmt(b['brewed_volume_l'])} L" if num(b["brewed_volume_l"]) else ""), ("Efficiency", f"{fmt(b['efficiency'], 1)} %" if num(b["efficiency"]) else ""), ("OG", f"{fmt(b['og'], 1)} °P" if num(b["og"]) else ""),
+                 ("Last gravity", f"{fmt(fg.iloc[-1], 1)} °P, {fmt(abv(b['og'], fg.iloc[-1]), 1)} % ABV" if len(fg) else ""), ("IBU / EBC", f"{fmt(rec.get('ibus'))} / {fmt(rec.get('ebc'))}" if rec else ""), ("Losses", f"{fmt(b['loss_l'])} L")]
+        facts = [(k, txt(v) or "-") for k, v in facts]
+        out = [p(b["recipe_name"], "t"), p(f"Batch #{bid}, code {b['batch_code'] or bid}", "g"), Spacer(1, 4 * mm), table(["", "", "", ""], [[facts[i][0], facts[i][1], facts[i + 1][0], facts[i + 1][1]] for i in range(0, len(facts), 2)], [2, 4, 2, 4])]
+        if b["notes"]:
+            out += [p("Notes", "h"), p(b["notes"])]
+        acts = ev[ev["event_type"].str.lower() != "reading"]
+        out.append(p("Events", "h"))
+        out.append(table(["Date", "Event", "From / to", "Notes"], [[day(r["event_date"]), r["event_type"], " → ".join(x for x in dict.fromkeys([r["from_vessel"], r["to_vessel"]]) if x), r["notes"]] for r in acts.to_dict("records")], [2, 2.4, 3, 5]) if len(acts) else p("No events logged.", "g"))
+        if len(rd):
+            import matplotlib
+            matplotlib.use("Agg")
+            from matplotlib.figure import Figure
+            f = Figure(figsize=(7.2, 2.6))
+            show = [(c, n) for c, n in (("gravity", "Gravity (°P)"), ("temp", "Temp (°C)"), ("pressure", "Pressure (bar)")) if rd[c].notna().sum() > 1]
+            for i, (c, n) in enumerate(show):
+                ax = f.add_subplot(1, len(show), i + 1)
+                s = rd[rd[c].notna()]
+                ax.plot((s["event_date"] - rd["event_date"].min()).dt.total_seconds() / 86400, s[c], color="#0086a8", lw=1.8, marker="o", ms=3)
+                ax.set_title(n, fontsize=8, loc="left")
+                ax.set_xlabel("Days", fontsize=7)
+                ax.tick_params(labelsize=7)
+                ax.grid(alpha=0.25)
+                ax.spines[["top", "right"]].set_visible(False)
+            img = io.BytesIO()
+            if show:
+                f.tight_layout()
+                f.savefig(img, format="png", dpi=170)
+                img.seek(0)
+            out += [p("Fermentation", "h"), *([Image(img, width=W, height=W * 2.6 / 7.2)] if show else []),
+                    table(["Date", "Gravity °P", "Temp °C", "Bar", "pH", "Notes"], [[f"{r['event_date']:%Y-%m-%d %H:%M}", fmt(r["gravity"], 2), fmt(r["temp"], 1), fmt(r["pressure"], 2), fmt(r["ph"], 2), r["notes"]] for r in rd.to_dict("records")], [3, 1.6, 1.4, 1.2, 1.2, 4], nums=(1, 2, 3, 4))]
+        out.append(p("Materials", "h"))
+        out.append(table(["Ingredient", "Qty", "Unit", f"Cost ({CUR})"], [[r["ingredient_name"], fmt(r["quantity"], 2), r["unit"], fmt(r["total_cost"], 2)] for r in cons.to_dict("records")], [6, 2, 1.5, 2], nums=(1, 3), total=["Total", "", "", fmt(cons["total_cost"].sum(), 2)]) if len(cons) else p("No materials logged.", "g"))
+        out.append(p("Kegging", "h"))
+        out.append(table(["Product", "Units", "Beer (L)", "Warehouse", f"Cost ({CUR})"], [[r["composite_name"], fmt(r["units_produced"]), fmt(r["beer_volume_l"]), r["warehouse"], fmt(r["actual_cost"], 2)] for r in keg.to_dict("records")], [5, 1.2, 1.5, 2.5, 2], nums=(1, 2, 4)) if len(keg) else p("No kegging logged.", "g"))
+        return out
+    return _pdf(f"Production report, batch #{bid}", f"Generated {now():%Y-%m-%d %H:%M}", build, confidential=True)
 
-    Looks for common locations like assets/logo.(png|jpg|jpeg|webp) or logo.(png|...).
-    """
+
+# =====================================================================
+# 3. INTERFACE
+# =====================================================================
+INK, MUTED, LINE = "#16242B", "#5B6B73", "#D5DCE0"
+SERIES = ["#0086a8", "#e8702a", "#6a4ce2", "#e0a100", "#d4588c"]
+EVENT_COLORS = {"Production": "#17494D", "Brewing": "#17494D", "Transfer": "#1F5FA8", "Packaging": "#A34A10", "Cleaning": "#51606A", "Maintenance": "#A3273A", "Meeting": "#5A3FC0", "Task": "#7A5A00", "Other": "#51606A"}
+EVENT_TYPES = ["Brewing", "Fermentation", "Transfer", "Packaging", "Cleaning", "Maintenance", "Meeting", "Other"]
+THEME = {"primaryColor": "#17494D", "backgroundColor": "#FFFFFF", "secondaryBackgroundColor": "#EFF3F4", "textColor": INK, "borderColor": LINE, "baseRadius": "0.3rem", "showWidgetBorder": True,
+         "font": "Barlow:https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&display=swap", "headingFont": "Barlow", "linkColor": "#0A6C8A", "chartCategoricalColors": SERIES}
+
+CSS = """<style>
+[data-testid="stMainBlockContainer"]{padding-top:3.2rem;padding-bottom:4rem;max-width:1380px}
+h1{font-size:2rem!important;font-weight:600!important;letter-spacing:-.01em;padding-bottom:.55rem!important}
+h2{font-size:1.35rem!important;font-weight:600!important}h3{font-size:1.08rem!important;font-weight:600!important}
+[data-testid="stMetricValue"]{font-size:1.7rem;font-weight:600;font-variant-numeric:tabular-nums}
+[data-testid="stMetricLabel"] p{color:#5B6B73}
+.lede{color:#5B6B73;margin:-.75rem 0 .6rem;max-width:70ch}
+.hd{color:#5B6B73;font-size:.82rem;font-weight:500;margin-bottom:-.6rem}
+.cellar{display:grid;grid-template-columns:repeat(auto-fill,minmax(196px,1fr));gap:1.4rem 1.2rem;margin:.4rem 0 1rem}
+.tank{display:flex;gap:.8rem;align-items:flex-end;min-width:0}
+.tank img{width:64px;height:100px;flex:none}
+.tank .tx{min-width:0;line-height:1.3;font-size:.86rem;padding-bottom:.15rem;color:#16242B}
+.tank .nm{font-weight:600;font-size:1.02rem}
+.tank .be{font-weight:500;overflow-wrap:anywhere}
+.tank .mu{color:#5B6B73;font-variant-numeric:tabular-nums}
+.tank .wa{color:#A34A10;font-weight:600}
+.agenda{display:grid;grid-template-columns:6.2rem 1fr;gap:.35rem .8rem;font-size:.93rem;color:#16242B}
+.agenda .d{color:#5B6B73;font-variant-numeric:tabular-nums}.agenda .late{color:#A3273A;font-weight:600}
+.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid #D5DCE0;border-left:1px solid #D5DCE0;color:#16242B}
+.cal>div{border-right:1px solid #D5DCE0;border-bottom:1px solid #D5DCE0;padding:.3rem .35rem;min-width:0}
+.cal .dow{font-size:.82rem;font-weight:600;color:#5B6B73}
+.cal .day{min-height:6.4rem}.cal .off{background:#F6F8F9}
+.cal .n{font-size:.85rem;font-variant-numeric:tabular-nums;display:inline-block;min-width:1.5rem;text-align:center;margin-bottom:.2rem}
+.cal .now .n{background:#17494D;color:#fff;border-radius:1rem;font-weight:600}
+.ev{color:#fff;font-size:.78rem;line-height:1.25;padding:.15rem .35rem;border-radius:.2rem;margin-bottom:.2rem;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
+.ev.done{opacity:.55;text-decoration:line-through}
+.key{display:flex;flex-wrap:wrap;gap:.3rem 1rem;font-size:.84rem;color:#5B6B73;margin-top:.5rem}.key i{display:inline-block;width:.7rem;height:.7rem;border-radius:.15rem;margin-right:.35rem;vertical-align:-.05rem}
+.steps{display:flex;flex-wrap:wrap;gap:.25rem;margin:.2rem 0 .9rem;font-size:.86rem}
+.steps span{padding:.22rem .7rem;background:#EFF3F4;color:#5B6B73;border-radius:.2rem}.steps .past{background:#CFDCDD;color:#16242B}.steps .on{background:#17494D;color:#fff;font-weight:600}
+@media(max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"]{min-width:44%!important;flex:1 1 44%!important}.cal .ev{font-size:0;height:.5rem;padding:0}.cal .day{min-height:3.4rem}.cellar{grid-template-columns:1fr 1fr;gap:1rem .6rem}.tank{gap:.5rem}.tank img{width:46px;height:72px}}
+</style>"""
+
+
+def apply_theme():
+    """Tema embutido, para o app ficar certo mesmo sem .streamlit/config.toml."""
     try:
-        base_dirs = []
-        # Prefer directory of this file, then current working directory
-        try:
-            base_dirs.append(Path(__file__).resolve().parent)
-        except Exception:
-            pass
-        try:
-            base_dirs.append(Path.cwd())
-        except Exception:
-            pass
-
-        candidates = [
-            Path("assets") / "logo.png",
-            Path("assets") / "logo.jpg",
-            Path("assets") / "logo.jpeg",
-            Path("assets") / "logo.webp",
-            Path("logo.png"),
-            Path("logo.jpg"),
-            Path("logo.jpeg"),
-            Path("logo.webp"),
-        ]
-        for bd in base_dirs:
-            for rel in candidates:
-                p = (bd / rel).resolve()
-                if p.exists() and p.is_file():
-                    return str(p)
+        from streamlit import config
+        if config.get_option("theme.primaryColor") is None:
+            for k, v in THEME.items():
+                config.set_option(f"theme.{k}", v)
     except Exception:
-        return None
+        pass
+    st.html(CSS)
+
+
+def fmt(v, d=None):
+    """1234.5 -> '1 234.5'. Sem casas definidas, mostra só as necessárias."""
+    if v is None or (isinstance(v, float) and v != v) or v == "":
+        return ""
+    v = num(v)
+    if d is None:
+        d = 0 if abs(v - round(v)) < 5e-4 or abs(v) >= 1000 else (1 if abs(v) >= 100 else 2)
+        s = f"{v:,.{d}f}"
+        s = s.rstrip("0").rstrip(".") if "." in s else s
+    else:
+        s = f"{v:,.{d}f}"
+    s = s.replace(",", "\u00a0")
+    return s[1:] if s.strip("-0.") == "" and s.startswith("-") else s
+
+
+def money(v, d=0, cur=None):
+    return f"{fmt(v, d)} {cur or CUR}"
+
+
+def day(v):
+    d = pd.to_datetime(v, errors="coerce")
+    return "" if pd.isna(d) else f"{d:%Y-%m-%d}"
+
+
+def lookup(ids, values, default=0.0):
+    """Casa ids com números de outra tabela, mesmo que alguma esteja vazia."""
+    d = values.to_dict()
+    return pd.Series([num(d.get(i), default) for i in ids], index=ids.index, dtype=float)
+
+
+def as_date(v, default=None):
+    d = pd.to_datetime(v, errors="coerce")
+    return default if pd.isna(d) else d.date()
+
+
+def plural(n, one, many=None):
+    return f"{fmt(n)} {one if abs(num(n) - 1) < 1e-9 else many or one + 's'}"
+
+
+def esc(v):
+    return html.escape(txt(v))
+
+
+@st.cache_data(show_spinner=False)
+def logo_path():
+    here = Path(__file__).resolve().parent
+    for base in (here, Path.cwd()):
+        for p in ("assets/logo", "logo"):
+            for e in ("png", "jpg", "jpeg", "webp"):
+                f = base / f"{p}.{e}"
+                if f.is_file():
+                    return str(f)
     return None
 
 
-# -----------------------------
-# Navegação
-# -----------------------------
-_logo_path = _find_logo_path()
-if _logo_path:
-    st.sidebar.image(_logo_path, width=140)
+def title(text_, lede=""):
+    st.title(text_, anchor=False)
+    if lede:
+        st.html(f"<p class='lede'>{esc(lede)}</p>")
 
-page = st.sidebar.radio("Navigation", [
-    "Dashboard", "Analytics", "Breweries", "Ingredients", "Products", "Orders", "Purchases", 
-    "Recipes", "Production", "Calendar"
-], key="page", on_change=_on_page_change)
-st.sidebar.markdown("---")
-if "_last_page" not in st.session_state:
-    st.session_state["_last_page"] = page
-st.sidebar.info(f"👤 Role: {st.session_state.get('auth_role','viewer')} | Mode: {'Visualization' if is_visualization_mode() else 'Edit'}")
 
-# -----------------------------
-# Dashboard Page
-# -----------------------------
-if page == "Dashboard":
-    logo_path = _find_logo_path()
-    if logo_path:
-        col_logo, col_title = st.columns([1, 6])
-        with col_logo:
-            st.image(logo_path, width=90)
-        with col_title:
-            st.title("🏭 Brewery Dashboard")
-    else:
-        st.title("🏭 Brewery Dashboard")
+def h(text_):
+    st.subheader(text_, anchor=False)
 
-    # Métricas principais
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        total_breweries = len(data["breweries"])
-        st.metric("Breweries", total_breweries)
-    with col2:
-        total_equipment = len(data["equipment"])
-        st.metric("Equipment", total_equipment)
-    with col3:
-        orders_df = data["production_orders"]
-        if not orders_df.empty:
-            active_batches = len(orders_df[orders_df["status"].isin(["Fermenting", "Conditioning", "Packaging", "Brewing"])])
-            st.metric("Active Batches", active_batches)
+
+def sections(key, names):
+    """Subpáginas. Só a seção aberta é calculada (st.tabs calcularia todas)."""
+    return st.segmented_control("Section", names, default=names[0], required=True, key=key, label_visibility="collapsed")
+
+
+def pick(label, options, key, fmt_=str, **kw):
+    """Selectbox que não quebra quando a opção guardada deixou de existir."""
+    options = list(options)
+    if key in st.session_state and st.session_state[key] not in options:
+        del st.session_state[key]
+    return st.selectbox(label, options, key=key, format_func=fmt_, **kw)
+
+
+def locked(what="make changes"):
+    """Avisa quando está em modo leitura. Devolve True se não pode editar."""
+    if can_write():
+        return False
+    st.info(("Turn off read-only mode in the sidebar" if is_admin() else "Sign in as admin in the sidebar") + f" to {what}.", icon=":material/lock:")
+    return True
+
+
+def confirm(label, message, key, yes=None, **kw):
+    """Botão com confirmação. Devolve True quando confirmado."""
+    with st.popover(label, **kw):
+        st.write(message)
+        return st.button(yes or label, key=key, type="primary")
+
+
+def table(df, spec, key=None, height=None, empty="Nothing here yet."):
+    """Tabela com rótulos e formatos. spec: {coluna: (rótulo, tipo)}."""
+    if df is None or df.empty:
+        st.caption(empty)
+        return
+    C = st.column_config
+    cfg = {}
+    for c, (lab, k) in spec.items():
+        if k == "date":
+            cfg[c] = C.DateColumn(lab, format="YYYY-MM-DD")
+        elif k == "time":
+            cfg[c] = C.DatetimeColumn(lab, format="YYYY-MM-DD HH:mm")
+        elif k.startswith("n"):
+            cfg[c] = C.NumberColumn(lab, format=f"%.{k[1:] or 0}f")
+        elif k == "bool":
+            cfg[c] = C.CheckboxColumn(lab)
         else:
-            st.metric("Active Batches", 0)
-    with col4:
-        total_ingredients = len(data["ingredients"])
-        st.metric("Ingredients", total_ingredients)
-    
-    # Layout com duas colunas
-    col_left, col_right = st.columns([2, 1])
-    
-    with col_left:
-        # CALENDÁRIO
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📅 Production Calendar")
-        
-        today = datetime.now()
-        col_cal1, col_cal2 = st.columns(2)
-        with col_cal1:
-            selected_month = st.selectbox("Month", range(1, 13), index=today.month-1, format_func=lambda x: calendar.month_name[x])
-        with col_cal2:
-            selected_year = st.selectbox("Year", range(today.year-1, today.year+2), index=1)
-        # Hover-only calendar (no click selection)
+            cfg[c] = C.TextColumn(lab)
+    out = df[list(spec)]
+    size = {"height": height} if height else ({"height": 420} if len(out) > 11 else {})
+    st.dataframe(out, column_config=cfg, hide_index=True, width="stretch", key=key, placeholder="", **size)
 
-        # Criar calendário
-        cal = calendar.monthcalendar(selected_year, selected_month)
-        
-        # Cabeçalho
-        days_header = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        cols = st.columns(7)
-        for i, day in enumerate(days_header):
-            cols[i].write(f"**{day}**")
-        
-        # Dias
-        for week in cal:
-            cols = st.columns(7)
-            for i, day in enumerate(week):
-                if day == 0:
-                    cols[i].write("")
-                else:
-                    current_date = date(selected_year, selected_month, day)
-                    is_today = (current_date == today.date())
-                    
-                    day_class = "calendar-day today" if is_today else "calendar-day"
-                    
-                    with cols[i].container():
-                        # Build a single HTML cell so events render INSIDE the day box
-                        event_badges = []
 
-                        events_today = pd.DataFrame()
-                        events_df = data.get("calendar_events", pd.DataFrame())
-                        if not events_df.empty:
-                            events_df = events_df.copy()
-                            if "start_date" in events_df.columns:
-                                events_df["start_date"] = pd.to_datetime(events_df["start_date"]).dt.date
-                                events_today = events_df[events_df["start_date"] == current_date]
-                        for _, event in events_today.iterrows():
-                            event_color = {
-                                "Brewing": "#4caf50",
-                                "Transfer": "#2196f3",
-                                "Packaging": "#ff9800",
-                                "Cleaning": "#f59e0b",
-                                "Maintenance": "#ef4444",
-                                "Meeting": "#9c27b0",
-                                "Other": "#757575",
-                            }.get(event.get("event_type", "Other"), "#757575")
+def csv_button(df, name, key, label="Download CSV"):
+    st.download_button(label, df.to_csv(index=False).encode("utf-8-sig"), name, "text/csv", key=key, icon=":material/download:")
 
-                            full_title = str(event.get("title", "Event") or "Event")
-                            short_title = full_title
-                            if len(full_title) > 25:
-                                short_title = full_title[:22] + "..."
 
-                            ev_type = str(event.get("event_type", "") or "")
-                            equipment = str(event.get("equipment", "") or "")
-                            notes = str(event.get("notes", "") or "").strip()
-                            if len(notes) > 260:
-                                notes = notes[:260] + "..."
+def step_for(unit):
+    return (0.1, "%.3f") if txt(unit).lower() in {"kg", "l", "lb"} else (1.0, "%.2f")
 
-                            tooltip_parts = [
-                                f"<div class='tt-title'>{html.escape(full_title)}</div>"
-                            ]
-                            meta = " • ".join([p for p in [ev_type, current_date.strftime('%Y-%m-%d')] if p])
-                            if meta:
-                                tooltip_parts.append(f"<div class='tt-meta'>{html.escape(meta)}</div>")
-                            if equipment:
-                                tooltip_parts.append(f"<div class='tt-line'><b>Equipment:</b> {html.escape(equipment)}</div>")
-                            if notes:
-                                tooltip_parts.append(f"<div class='tt-line'>{html.escape(notes)}</div>")
 
-                            tooltip_html = "".join(tooltip_parts)
+def lines(key, opts, label, unit=None, init=None, price=None, hint=None, what="Ingredient", add="Add line", empty_rows=1, price_label="Unit price"):
+    """Editor de itens: uma linha por item, com quantidade e, opcionalmente, preço.
 
-                            event_badges.append(
-                                f"<div class='calendar-event' style='background-color:{event_color};'>"
-                                f"{html.escape(short_title)}"
-                                f"<div class='event-tooltip'>{tooltip_html}</div>"
-                                f"</div>"
-                            )
+    opts: ids disponíveis. label(id), unit(id), price(id) descrevem cada um; hint(id, qtd) devolve (texto, é_problema).
+    init: [{"item": id, "qty": n, "price": n, "unit": u}]. Devolve só as linhas preenchidas.
+    """
+    ss, k = st.session_state, f"ln_{key}"
+    if k not in ss:
+        ss[k] = [{"rid": uuid.uuid4().hex[:8], "item": None, "qty": 0.0, **r} for r in (init or [{}] * empty_rows)]
+    rows = ss[k]
+    W = [4.2, 1.7, 1.7, 2.4, 0.6] if price else [4.2, 1.7, 3, 0.6]
+    if rows:
+        for c, n in zip(st.columns(W), [what, "Quantity", *([price_label] if price else []), ""]):
+            if n:
+                c.html(f"<div class='hd'>{n}</div>")
 
-                        badges_html = "".join(event_badges)
-                        cell_html = f"""
-  <div class="{day_class}">
-    <div style="font-weight:600; margin-bottom:4px;">{day}</div>
-    {badges_html}
-  </div>
-"""
-                        st.markdown(cell_html, unsafe_allow_html=True)
-        
-        # Add new event
-        with st.expander("➕ Add New Event"):
-            with st.form("add_event_form", clear_on_submit=True):
-                col_e1, col_e2 = st.columns(2)
-                with col_e1:
-                    event_title = st.text_input("Event Title")
-                    event_type = st.selectbox(
-                        "Event Type",
-                        ["Brewing", "Fermentation", "Packaging", "Cleaning", "Maintenance", "Meeting", "Other"],
-                    )
-                with col_e2:
-                    event_date = st.date_input("Event Date", today)
-                    equipment = st.text_input("Equipment (Optional)")
-                event_notes = st.text_area("Notes")
+    def drop(rid):
+        ss[k] = [r for r in ss[k] if r["rid"] != rid]
 
-                repeat = st.radio(
-                    "Repeat",
-                    ["No repeat", "Daily", "Weekly", "Monthly"],
-                    horizontal=True,
-                    index=0,
-                )
-                repeat_until = None
-                if repeat != "No repeat":
-                    default_until = event_date + timedelta(days=30 if repeat in ("Daily", "Weekly") else 90)
-                    repeat_until = st.date_input("Repeat until", default_until)
-                    st.caption("Creates multiple events up to the selected date.")
+    out = []
+    for r in rows:
+        rid = r["rid"]
+        c = st.columns(W, vertical_alignment="center")
+        ok = list(opts) + ([r["item"]] if r["item"] and r["item"] not in opts else [])
+        wk = f"{k}_{rid}_i"
+        if wk not in ss or (ss[wk] is not None and ss[wk] not in ok):
+            ss[wk] = r["item"] if r["item"] in ok else None
+        item = c[0].selectbox(what, ok, key=wk, format_func=label, placeholder="Choose", label_visibility="collapsed")
+        u = txt((unit(item) if unit else "") or r.get("unit")) if item else ""
+        step, f = step_for(u)
+        qk = f"{k}_{rid}_q"
+        ss.setdefault(qk, float(r["qty"]))
+        qty = c[1].number_input(f"Quantity {u}", min_value=0.0, step=step, format=f, key=qk, label_visibility="collapsed")
+        p = 0.0
+        if price:
+            pk = f"{k}_{rid}_p_{item}"
+            ss.setdefault(pk, float(r["price"]) if r.get("price") is not None and item == r["item"] else float(price(item) if item else 0))
+            p = c[2].number_input(price_label, min_value=0.0, step=0.5, format="%.2f", key=pk, label_visibility="collapsed")
+            r["price"] = p
+        c[-1].button("", icon=":material/close:", key=f"{k}_{rid}_x", on_click=drop, args=(rid,), type="tertiary", help="Remove line")
+        r.update(item=item, qty=qty)
+        if item:
+            note, bad = hint(item, qty) if hint else ("", False)
+            note = f"{u}. {note}" if u and note else u or note
+            if note:
+                c[-2].markdown(f":small[:red[{note}]]" if bad else f":small[:gray[{note}]]")
+            if qty > 0:
+                out.append({"item": item, "qty": qty, "price": p, "unit": u})
+    st.button(add, icon=":material/add:", key=f"{k}_add", on_click=lambda: ss[k].append({"rid": uuid.uuid4().hex[:8], "item": None, "qty": 0.0}))
+    return out
 
-                submitted = st.form_submit_button("Add Event", type="primary", use_container_width=True)
 
-            if submitted and event_title:
-                def _add_month(d: date) -> date:
-                    """Return the same day in the next month (or last valid day)."""
-                    y = d.year + (d.month // 12)
-                    m = (d.month % 12) + 1
-                    last_day = calendar.monthrange(y, m)[1]
-                    return date(y, m, min(d.day, last_day))
+def clear_lines(key):
+    for k in [k for k in st.session_state if str(k).startswith(f"ln_{key}")]:
+        del st.session_state[k]
 
-                dates_to_create = [event_date]
-                if repeat != "No repeat" and repeat_until and repeat_until >= event_date:
-                    max_occurrences = 400
-                    current = event_date
-                    while len(dates_to_create) < max_occurrences:
-                        if repeat == "Daily":
-                            current = current + timedelta(days=1)
-                        elif repeat == "Weekly":
-                            current = current + timedelta(weeks=1)
-                        else:  # Monthly
-                            current = _add_month(current)
-                        if current > repeat_until:
-                            break
-                        dates_to_create.append(current)
 
-                base_event = {
-                    "title": event_title,
-                    "event_type": event_type,
-                    "end_date": None,
-                    "equipment": equipment,
-                    "batch_id": "",
-                    "notes": event_notes,
-                    "created_by": "User",
-                }
+class Ing:
+    """Ingredientes prontos para os editores: opções, rótulos, unidade e aviso de estoque."""
 
-                for d in dates_to_create:
-                    new_event = dict(base_event)
-                    new_event["start_date"] = d
-                    new_event["end_date"] = d
-                    insert_data("calendar_events", new_event)
+    def __init__(self, only=None):
+        df = ingredients()
+        self.by = {r["id_ingredient"]: r for r in df.to_dict("records")}
+        self.names = {}
+        for i, r in self.by.items():
+            self.names.setdefault(norm(r["name"]), i)
+        use = [i for i, r in self.by.items() if r["status"].lower() != "inactive" and (only is None or only(r))]
+        self.opts = sorted(use, key=lambda i: self.label(i).lower())
 
-                data = get_all_data()
-                if len(dates_to_create) == 1:
-                    st.success("Event added!")
-                else:
-                    st.success(f"{len(dates_to_create)} events added!")
+    def label(self, i):
+        r = self.by.get(i)
+        if r is None:
+            return f"{str(i)[1:]} (not in Ingredients)"
+        return f"{r['name']}, {r['manufacturer']}" if r["manufacturer"] else r["name"]
+
+    def unit(self, i):
+        return self.by[i]["unit"] if i in self.by else ""
+
+    def cost(self, i):
+        return self.by[i]["cost"] if i in self.by else 0.0
+
+    def key(self, name):
+        """Nome gravado -> id; nomes sem cadastro viram '?nome' para não se perderem."""
+        return self.names.get(norm(name)) or f"?{name}"
+
+    def have(self, i, qty):
+        r = self.by.get(i)
+        if r is None:
+            return "This name isn't registered in Ingredients. Choose a substitute.", True
+        return f"{fmt(r['stock'])} {r['unit']} in stock." + (" Not enough." if qty > r["stock"] + 1e-9 else ""), qty > r["stock"] + 1e-9
+
+    def rows(self, ls):
+        bad = [self.label(x["item"]) for x in ls if x["item"] not in self.by]
+        if bad:
+            raise UserError("Choose a registered ingredient instead of: " + ", ".join(bad))
+        return [{**x, "row": self.by[x["item"]]} for x in ls]
+
+
+# ---------- Tanques ----------
+EBC_SCALE = [(4, "#F8E9A0"), (6, "#F5D76E"), (8, "#F0C04A"), (12, "#E5A02C"), (16, "#D4851D"), (22, "#BC6A17"), (30, "#9A4E12"), (40, "#77380F"), (55, "#54260C"), (75, "#3A1A0A"), (9999, "#231007")]
+
+
+def beer_color(ebc):
+    e = num(ebc)
+    return next(c for lim, c in EBC_SCALE if e <= lim) if e > 0 else "#E5A02C"
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def tank_img(conical, pct, color):
+    body = "M6 16Q32 4 58 16V64L40 92H24L6 64Z" if conical else "M6 16Q32 4 58 16V84Q32 96 6 84Z"
+    top = 96 - 86 * max(0, min(1, pct))
+    fill = f"<rect x='0' y='{top:.1f}' width='64' height='100' fill='{color}'/><rect x='0' y='{top:.1f}' width='64' height='2.5' fill='#fff' opacity='.55'/>" if pct > 0 else ""
+    svg = (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 100'><defs><clipPath id='c'><path d='{body}'/></clipPath></defs><path d='{body}' fill='#EFF3F4'/><g clip-path='url(#c)'>{fill}</g>"
+           f"<path d='{body}' fill='none' stroke='#16242B' stroke-width='1.8' stroke-linejoin='round'/><path d='M32 10V4' stroke='#16242B' stroke-width='2.4'/></svg>")
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+def is_tank(type_):
+    return bool(re.search(r"tank|bbt|ferment|serv", txt(type_), re.I)) and not re.search(r"liquor", txt(type_), re.I)
+
+
+def tanks():
+    eq = T("equipment")
+    return eq[pd.Series([is_tank(x) for x in eq["type"]], index=eq.index, dtype=bool)]
+
+
+def tank_board(df=None):
+    """Cada tanque desenhado com o volume real e a cor da cerveja (EBC da receita)."""
+    df = tanks() if df is None else df
+    occ, ebc = occupied(), dict(zip(T("recipes")["id_recipe"], T("recipes")["ebc"]))
+    brew = T("production_events")
+    brew = brew[brew["event_type"].str.lower() == "brew"].drop_duplicates("batch_id", keep="last").set_index("batch_id")["event_date"]
+    cells = []
+    for r in df.to_dict("records"):
+        b, cap = occ.get(r["name"]), num(r["capacity_liters"])
+        if b:
+            vol = b["volume"]
+            pct = vol / cap if cap > 0 else 0.6
+            d0 = brew.get(b["id_batch"])
+            days = f"day {(today() - d0.date()).days}" if d0 is not None and not pd.isna(d0) else ""
+            info = (f"<div class='be'>{esc(b['recipe_name'])}</div><div class='mu'>{fmt(vol)}" + (f" of {fmt(cap)}" if cap > 0 else "") + f" L</div><div class='mu'>{esc(b['stage_name'])}{', ' + days if days else ''}</div>")
+            color = beer_color(ebc.get(b["recipe_id"]))
+        else:
+            pct, color = 0, "#fff"
+            state = r["status"] or "Empty"
+            if state == "In Use":
+                state = "Empty"
+            info = f"<div class='{'wa' if state in ('Cleaning', 'Maintenance', 'Out of Service') else 'mu'}'>{'Needs cleaning' if state == 'Cleaning' else esc(state)}</div>" + (f"<div class='mu'>{fmt(cap)} L</div>" if cap > 0 else "")
+        img = tank_img("ferment" in r["type"].lower() or "unitank" in r["type"].lower(), round(pct, 3), color)
+        cells.append(f"<div class='tank'><img src='{img}' alt='{esc(r['name'])}, {round(pct * 100)}% full'><div class='tx'><div class='nm'>{esc(r['name'])}</div>{info}</div></div>")
+    if cells:
+        st.markdown(f"<div class='cellar'>{''.join(cells)}</div>", unsafe_allow_html=True)
+    else:
+        st.info("No tanks yet. Add fermenters and bright tanks in Equipment to see the cellar here.")
+
+
+# ---------- Gráficos ----------
+def chart(fig, key, height=300):
+    fig.update_layout(height=height, margin=dict(l=8, r=8, t=28, b=8), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", font=dict(family="Barlow, sans-serif", size=13, color=INK), legend=dict(orientation="h", y=1.12, x=0, title=None),
+                      hoverlabel=dict(bgcolor="#fff", font_color=INK), bargap=0.35, barcornerradius=4, colorway=SERIES, separators=". ")
+    fig.update_xaxes(showgrid=False, linecolor=LINE, tickfont_color=MUTED, title_font_color=MUTED, automargin=True)
+    fig.update_yaxes(gridcolor="#E8EDEF", zerolinecolor=LINE, tickfont_color=MUTED, title_font_color=MUTED, automargin=True)
+    st.plotly_chart(fig, key=key, theme=None, config={"displayModeBar": False})
+
+
+def hbar(names, values, key, unit="", d=0):
+    """Ranking em barras horizontais, com o valor escrito na ponta."""
+    names, values = list(names)[::-1], list(values)[::-1]
+    short = [n if len(str(n)) <= 34 else str(n)[:32] + "…" for n in names]
+    fig = go.Figure(go.Bar(x=values, y=list(range(len(names))), orientation="h", marker_color=SERIES[0], text=[fmt(v, d) for v in values], textposition="outside", cliponaxis=False, customdata=names,
+                           hovertemplate="%{customdata}<br>%{text} " + unit + "<extra></extra>"))
+    fig.update_yaxes(tickvals=list(range(len(names))), ticktext=short, showgrid=False, zeroline=False)
+    fig.update_xaxes(visible=False, range=[min(0, min(values, default=0)) * 1.15, max(values, default=1) * 1.18 or 1])
+    chart(fig, key, max(140, 34 * len(names) + 40))
+
+
+def month_bars(df, date_col, series, key, unit="", height=300):
+    """Barras por mês. series: {coluna: nome}."""
+    m = df.assign(_m=df[date_col].dt.to_period("M"))
+    g = m.groupby("_m")[list(series)].sum()
+    if g.empty:
+        st.caption("No data in this period.")
+        return
+    g = g.reindex(pd.period_range(g.index.min(), g.index.max(), freq="M"), fill_value=0)
+    fig = go.Figure([go.Bar(x=[p.strftime("%b %Y") for p in g.index], y=g[c], name=n, marker_color=SERIES[i], customdata=[fmt(v) for v in g[c]], hovertemplate=f"%{{x}}<br>{n}: %{{customdata}} {unit}<extra></extra>") for i, (c, n) in enumerate(series.items())])
+    fig.update_layout(showlegend=len(series) > 1)
+    fig.update_yaxes(title=unit)
+    chart(fig, key, height)
+
+
+def fermentation_chart(rd, key):
+    """Curvas em painéis separados, porque cada medida tem a sua escala."""
+    show = [(c, n, col) for c, n, col in (("gravity", "Gravity, °P", SERIES[0]), ("temp", "Temperature, °C", SERIES[1]), ("pressure", "Pressure, bar", SERIES[2]), ("ph", "pH", SERIES[4])) if rd[c].notna().any()]
+    if not show:
+        return
+    fig = make_subplots(rows=1, cols=len(show), subplot_titles=[n for _, n, _ in show], horizontal_spacing=0.07)
+    for i, (c, n, col) in enumerate(show, 1):
+        s = rd[rd[c].notna()]
+        fig.add_trace(go.Scatter(x=s["event_date"], y=s[c], mode="lines+markers", line=dict(color=col, width=2), marker_size=8, name=n, hovertemplate="%{x|%d %b %H:%M}<br>%{y}<extra></extra>"), 1, i)
+        fig.update_yaxes(rangemode="tozero" if c in {"gravity", "pressure"} else "normal", row=1, col=i)
+    fig.update_layout(showlegend=False)
+    fig.update_xaxes(tickformat="%d %b", nticks=5)
+    fig.update_annotations(font_size=13, font_color=INK)
+    chart(fig, key, 260)
+
+
+# =====================================================================
+# 4. PÁGINAS
+# =====================================================================
+def go_batch(bid):
+    st.session_state["batch_sel"] = sid(bid)
+    st.session_state["prod_sec"] = "Batches"
+    st.switch_page(PAGES["production"])
+
+
+# ---------- Dashboard ----------
+def agenda_items(d0, d1):
+    """Eventos do calendário, tarefas e entregas num período: [(data, tipo, título, detalhe, id)]."""
+    out = []
+    for e in T("calendar_events").to_dict("records"):
+        a, b = as_date(e["start_date"]), as_date(e["end_date"])
+        if a is None:
+            continue
+        b = min(b or a, a + timedelta(days=60))
+        for i in range((max(b, a) - a).days + 1):
+            x = a + timedelta(days=i)
+            if d0 <= x <= d1:
+                out.append((x, e["event_type"] or "Other", e["title"], " ".join(v for v in (e["equipment"], e["notes"]) if v), e["id_event"]))
+    for e in T("tasks").to_dict("records"):
+        x = as_date(e["due_date"])
+        if x and d0 <= x <= d1:
+            out.append((x, "Task", e["title"], e["description"], "done" if e["status"] == "Done" else ""))
+    return sorted(out, key=lambda r: (r[0], r[1], r[2]))
+
+
+def page_dashboard():
+    need("production_batches", "production_events", "equipment", "recipes", "ingredients", "sales_orders", "calendar_events", "tasks", "composite_inventory", "composite_products")
+    title("Cellar", f"{today():%A %d %B}. What is in the tanks, what is due and what is running low.")
+    b, ing, o = batches(), ingredients(), T("sales_orders")
+    act_ = b[b["active"] & (b["current_vessel"] != "")]
+    low = ing[ing["low"] & (ing["status"].str.lower() != "inactive")]
+    open_ = o[o["status"].isin(["Draft", "Confirmed"])]
+    c = st.columns(4)
+    c[0].metric("Beer in tanks", f"{fmt(act_['volume'].sum())} L", help="Sum of the remaining volume of all active batches")
+    c[1].metric("Active batches", len(act_))
+    c[2].metric("Packaged stock", plural(on_hand()["units"].clip(lower=0).sum(), "unit"))
+    c[3].metric("Orders to deliver", len(open_))
+    tank_board()
+    if len(act_):
+        with st.container(horizontal=True):
+            for r in act_.to_dict("records"):
+                if st.button(f"Open {r['current_vessel']}", key=f"dash_{r['id_batch']}", help=r["label"]):
+                    go_batch(r["id_batch"])
+    left, right = st.columns([3, 2], gap="large")
+    with left:
+        h("Next 7 days")
+        t0 = today()
+        items = [(d, "Task" if k == "Task" else k, n, x) for d, k, n, x, i in agenda_items(t0, t0 + timedelta(days=7)) if i != "done"]
+        items += [(as_date(r["delivery_date"], t0), "Delivery", f"{r['customer_name']}, {r['order_no']}", r["deposit_name"]) for r in open_.to_dict("records") if as_date(r["delivery_date"], t0) <= t0 + timedelta(days=7)]
+        clean = tanks()
+        items += [(as_date(r["cleaning_due"]), "Cleaning", f"Clean {r['name']}", "") for r in clean.to_dict("records") if as_date(r["cleaning_due"]) and as_date(r["cleaning_due"]) <= t0 + timedelta(days=7)]
+        eq = T("equipment")
+        items += [(as_date(r["next_maintenance"]), "Maintenance", f"Service {r['name']}", "") for r in eq.to_dict("records") if as_date(r["next_maintenance"]) and as_date(r["next_maintenance"]) <= t0 + timedelta(days=7)]
+        if items:
+            html_ = ""
+            for d, k, n, x in sorted(items, key=lambda r: (r[0], r[2]))[:14]:
+                when = "Today" if d == t0 else ("Tomorrow" if d == t0 + timedelta(days=1) else f"{d:%a %d %b}")
+                late = d < t0
+                html_ += f"<div class='{'late' if late else 'd'}'>{f'{(t0 - d).days} d late' if late else when}</div><div>{esc(n)}</div>"
+            st.html(f"<div class='agenda'>{html_}</div>")
+            if len(items) > 14:
+                st.caption(f"And {len(items) - 14} more in Calendar.")
+        else:
+            st.caption("Nothing scheduled.")
+    with right:
+        h("Running low")
+        if low.empty:
+            st.caption("Every ingredient is above its minimum.")
+        else:
+            table(low.sort_values("value")[["name", "stock", "low_stock_threshold", "unit"]], {"name": ("Ingredient", "t"), "stock": ("Stock", "n1"), "low_stock_threshold": ("Minimum", "n1"), "unit": ("Unit", "t")})
+        soon = ing[(ing["expiry_date"].notna()) & (ing["stock"] > 0) & (ing["expiry_date"] <= pd.Timestamp(today() + timedelta(days=30)))].sort_values("expiry_date")
+        if len(soon):
+            h("Expiring in 30 days")
+            table(soon, {"name": ("Ingredient", "t"), "stock": ("Stock", "n1"), "unit": ("Unit", "t"), "expiry_date": ("Expires", "date")})
+
+
+# ---------- Produção ----------
+STAGES = ["Planned", "Fermenting", "Conditioning", "Kegging", "Ready to Finish", "Completed"]
+
+
+def page_production():
+    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "recipes", "recipe_items", "ingredients", "equipment", "breweries", "composite_products", "composite_product_items", "deposits", "composite_inventory")
+    title("Production")
+    sec = sections("prod_sec", ["Batches", "New batch", "Finished"])
+    if sec == "Batches":
+        production_batches()
+    elif sec == "New batch":
+        new_batch()
+    else:
+        finished_batches()
+
+
+def production_batches():
+    b = batches()
+    live = b[b["active"]].assign(_t=lambda x: x["current_vessel"] == "").sort_values(["_t", "planned_date"], ascending=[True, False])
+    if live.empty:
+        st.info("No active batches. Plan one in New batch.", icon=":material/info:")
+        return
+    by = {r["id_batch"]: r for r in live.to_dict("records")}
+    bid = pick("Batch", by, "batch_sel", lambda i: f"{by[i]['label']}, {by[i]['stage_name'].lower()}" + (f" in {by[i]['current_vessel']}" if by[i]["current_vessel"] else f" for {day(by[i]['planned_date'])}"))
+    r = by[bid]
+    batch_header(r)
+    sec = sections("batch_sec", ["Overview", "Add action", "Readings", "Manage"]) if can_write() else "Overview"
+    if sec == "Overview":
+        batch_overview(r)
+    elif sec == "Add action":
+        batch_action(r)
+    elif sec == "Readings":
+        batch_readings(r)
+    else:
+        batch_manage(r)
+
+
+def batch_header(r):
+    i = STAGES.index(r["stage_name"]) if r["stage_name"] in STAGES else 0
+    st.html("<div class='steps'>" + "".join(f"<span class='{'on' if j == i else 'past' if j < i else ''}'>{s}</span>" for j, s in enumerate(STAGES)) + "</div>")
+    rd = readings(r["id_batch"])
+    g = rd["gravity"].dropna()
+    if num(r["brewed_volume_l"]) <= 0:
+        rec = T("recipes").set_index("id_recipe")
+        og = num(rec.loc[r["recipe_id"], "og"]) if r["recipe_id"] in rec.index else 0
+        c = st.columns(4)
+        c[0].metric("Planned", f"{fmt(r['volume'])} L", help=f"About {fmt(r['volume'] // 20)} KeyKegs of 20 L")
+        c[1].metric("Brew date", day(r["planned_date"]) or "Not set")
+        c[2].metric("Target OG", f"{fmt(og, 1)} °P" if og else "Not set")
+        c[3].metric("Brewhouse", r["brewhouse"] or "Not set")
+        return
+    c = st.columns(5)
+    c[0].metric("In the tank" if r["active"] else "Left over", f"{fmt(r['volume'])} L", help=f"About {fmt(r['volume'] // 20)} KeyKegs of 20 L")
+    c[1].metric("Vessel", r["current_vessel"] or "None yet")
+    c[2].metric("OG", f"{fmt(r['og'], 1)} °P" if num(r["og"]) else "Not set")
+    c[3].metric("Last gravity", f"{fmt(g.iloc[-1], 1)} °P" if len(g) else "No reading", help=f"Read on {day(rd.loc[g.index[-1], 'event_date'])}" if len(g) else None)
+    c[4].metric("ABV now", f"{fmt(abv(r['og'], g.iloc[-1]), 1)} %" if len(g) and num(r["og"]) else "Unknown", help="Balling formula, from OG and the last gravity reading")
+
+
+def batch_overview(r, pdf_open=True):
+    bid = r["id_batch"]
+    rd, ev = readings(bid), batch_events(bid)
+    if len(rd):
+        h("Fermentation")
+        fermentation_chart(rd, f"ferm_{bid}")
+    a, b = st.columns(2, gap="large")
+    with a:
+        h("Timeline")
+        tl = ev[ev["event_type"].str.lower() != "reading"]
+        mv = [" to ".join(x for x in dict.fromkeys([p, q]) if x) for p, q in zip(tl["from_vessel"], tl["to_vessel"])]
+        table(tl.assign(mv=mv), {"event_date": ("Date", "date"), "event_type": ("Action", "t"), "mv": ("Vessel", "t"), "notes": ("Notes", "t"), "created_by": ("By", "t")}, empty="No actions recorded yet.")
+        kg = T("production_keg_runs")
+        kg = kg[kg["batch_id"] == bid]
+        if len(kg):
+            h("Kegging")
+            table(kg, {"composite_name": ("Product", "t"), "units_produced": ("Units", "n0"), "beer_volume_l": ("Beer, L", "n0"), "warehouse": ("Warehouse", "t"), "actual_cost": (f"Cost, {CUR}", "n0")})
+    with b:
+        h("Materials")
+        cs = T("production_consumptions")
+        cs = cs[cs["batch_id"] == bid]
+        table(cs, {"ingredient_name": ("Ingredient", "t"), "quantity": ("Qty", "n1"), "unit": ("Unit", "t"), "total_cost": (f"Cost, {CUR}", "n0")}, empty="Materials appear here after the brew is recorded.")
+        beer, pack = batch_cost(bid)
+        if beer:
+            v = num(r["brewed_volume_l"])
+            st.caption(f"Beer {money(beer)}" + (f", {money(beer / v, 2)} per liter" if v else "") + (f". Packaging {money(pack)}" if pack else "") + ".")
+        if r["notes"]:
+            h("Notes")
+            st.text(r["notes"])
+        pdf_button(bid)
+
+
+def pdf_button(bid):
+    k = f"pdf_{bid}"
+    if st.button("Prepare production report", key=f"mk_{k}", icon=":material/picture_as_pdf:"):
+        with st.spinner("Building the PDF"):
+            st.session_state[k] = batch_pdf(bid)
+    if k in st.session_state:
+        st.download_button("Download PDF", st.session_state[k], f"production_report_batch_{bid}.pdf", "application/pdf", key=f"dl_{k}", type="primary")
+
+
+def vessel_options(r, vol, kinds=r"."):
+    """Tanques livres onde o volume cabe. {nome: rótulo}."""
+    occ, out = occupied(), {}
+    for e in tanks().to_dict("records"):
+        if e["name"] in occ or not re.search(kinds, e["type"], re.I) or not capacity_ok(e["capacity_liters"], vol) or e["status"] in {"Maintenance", "Out of Service"}:
+            continue
+        out[e["name"]] = f"{e['name']}, {fmt(e['capacity_liters'])} L" + (" (needs cleaning)" if e["status"] == "Cleaning" else "")
+    return out
+
+
+ACTIONS = ["Brew", "Reading", "Dry Hop", "Add Adjunct", "Conditioning", "Transfer", "Kegging", "Finish Batch"]
+
+
+def batch_action(r):
+    brewed = num(r["brewed_volume_l"]) > 0 or (batch_events(r["id_batch"])["event_type"].str.lower() == "brew").any()
+    kinds = [a for a in ACTIONS if (a == "Brew") != brewed]
+    if not brewed:
+        kinds = ["Brew"]
+    kind = st.pills("Action", kinds, default=kinds[0], key=f"act_{r['id_batch']}_{brewed}", required=True)
+    {"Brew": form_brew, "Reading": form_reading, "Dry Hop": form_addition, "Add Adjunct": form_addition, "Conditioning": form_conditioning, "Transfer": form_transfer, "Kegging": form_kegging, "Finish Batch": form_finish}[kind](r, kind)
+
+
+@st.fragment
+def form_brew(r, kind):
+    bid = r["id_batch"]
+    rec = T("recipes").set_index("id_recipe")
+    rec = rec.loc[r["recipe_id"]].to_dict() if r["recipe_id"] in rec.index else {}
+    c = st.columns(4)
+    d = c[0].date_input("Brew date", today(), key=f"bd_{bid}")
+    vol = c[1].number_input("Volume, L", min_value=0.0, value=num(r["planned_volume_l"]), step=10.0, key=f"bv_{bid}", help="Changing the volume recalculates the quantities below")
+    og = c[2].number_input("OG, °P", min_value=0.0, max_value=45.0, value=num(rec.get("og")), step=0.1, key=f"bo_{bid}")
+    eff = c[3].number_input("Efficiency, %", min_value=0.0, max_value=100.0, value=min(num(rec.get("efficiency")), 100.0), step=0.5, key=f"be_{bid}")
+    free = vessel_options(r, vol, "ferment|unitank") or vessel_options(r, vol)
+    c = st.columns([1, 3])
+    if free:
+        v = pick_in(c[0], "Fermenter", free, f"bf_{bid}", free.get)
+    else:
+        v = None
+        c[0].warning("No free tank fits this volume.")
+    notes = c[1].text_input("Notes", key=f"bn_{bid}")
+    base = num(rec.get("batch_volume"))
+    scale = vol / base if base > 0 and vol > 0 else 1.0
+    ing = Ing()
+    h("Ingredients")
+    if not base:
+        st.caption("This recipe has no batch volume, so quantities are not scaled.")
+    elif abs(scale - 1) > 1e-6:
+        st.caption(f"Scaled from the {fmt(base)} L recipe to {fmt(vol)} L.")
+    init = []
+    for x in recipe_items(r["recipe_id"]).to_dict("records"):
+        i = ing.key(x["ingredient_name"])
+        u = ing.unit(i) or x["unit"]
+        q = convert(num(x["quantity"]) * scale, x["unit"], u)
+        init.append({"item": i, "qty": round(q if q is not None else num(x["quantity"]) * scale, 3), "unit": u})
+    key = f"brew_{bid}_{vol:g}"
+    ls = lines(key, ing.opts, ing.label, ing.unit, init or None, hint=ing.have)
+    short = [x for x in ls if x["item"] in ing.by and x["qty"] > ing.by[x["item"]]["stock"] + 1e-9]
+    cost = sum(x["qty"] * ing.cost(x["item"]) for x in ls)
+    st.caption(f"Materials {money(cost)}" + (f", {money(cost / vol, 2)} per liter" if vol else "") + ".")
+    allow = st.checkbox("The stock numbers are wrong. Record anyway and let them go negative.", key=f"bneg_{bid}") if short else False
+    if st.button("Record brew", type="primary", key=f"bgo_{bid}", disabled=not free):
+        act(lambda: record_brew(r, d, vol, og, eff, v, notes, ing.rows(ls), allow), lambda cost: f"Brew recorded. Materials cost {money(cost)}.", lambda _: clear_lines(f"brew_{bid}"))
+
+
+def pick_in(col, *a, **kw):
+    with col:
+        return pick(*a, **kw)
+
+
+def form_reading(r, kind):
+    bid = r["id_batch"]
+    n = len(readings(bid))
+    with st.form(f"rd_{bid}_{n}"):
+        c = st.columns(6)
+        d = c[0].date_input("Date", today())
+        tm = c[1].time_input("Time", now().time().replace(second=0))
+        g = c[2].number_input("Gravity, °P", value=None, step=0.1, format="%.2f")
+        t_ = c[3].number_input("Temperature, °C", value=None, step=0.5)
+        p = c[4].number_input("Pressure, bar", value=None, step=0.1)
+        ph = c[5].number_input("pH", value=None, step=0.05, min_value=0.0, max_value=14.0)
+        notes = st.text_input("Notes")
+        go_ = st.form_submit_button("Save reading", type="primary")
+    if go_:
+        def save():
+            if all(x is None for x in (g, t_, p, ph)) and not notes.strip():
+                raise UserError("Enter at least one measurement.")
+            when = datetime.combine(d, tm)
+            if (readings(bid)["event_date"] == pd.Timestamp(when)).any():
+                raise UserError("There is already a reading at this exact time.")
+            with tx() as t:
+                log_event(t, r, "Reading", when, {"gravity_plato": g, "temp_c": t_, "pressure_bar": p, "ph": ph}, notes=notes, undo=False)
+        act(save, "Reading saved.")
+    fermentation_chart(readings(bid), f"fr_{bid}")
+
+
+@st.fragment
+def form_addition(r, kind):
+    bid = r["id_batch"]
+    hop = kind == "Dry Hop"
+    ing = Ing((lambda x: "hop" in x["category"].lower()) if hop else None)
+    if hop and not ing.opts:
+        ing = Ing()
+    c = st.columns([1, 3])
+    d = c[0].date_input("Date", today(), key=f"ad_{bid}_{kind}")
+    notes = c[1].text_input("Notes", key=f"an_{bid}_{kind}_{len(batch_events(bid))}")
+
+    def hint(i, q):
+        note, bad = ing.have(i, q)
+        if hop and convert(1, ing.unit(i), "g") and r["volume"]:
+            note += f" {fmt(convert(q, ing.unit(i), 'g') / r['volume'], 1)} g/L."
+        return note, bad
+    key = f"add_{bid}_{kind}"
+    ls = lines(key, ing.opts, ing.label, ing.unit, hint=hint)
+    if st.button(f"Record {kind.lower()}", type="primary", key=f"ago_{bid}_{kind}"):
+        act(lambda: record_addition(r, kind, d, notes, ing.rows(ls)), lambda c: f"{kind} recorded. Cost {money(c)}.", lambda _: clear_lines(key))
+
+
+def form_conditioning(r, kind):
+    with st.form(f"cond_{r['id_batch']}_{len(batch_events(r['id_batch']))}"):
+        c = st.columns([1, 1, 2])
+        d = c[0].date_input("Date", today())
+        temp = c[1].number_input("Target temperature, °C", value=2.0, step=0.5)
+        notes = c[2].text_input("Notes")
+        go_ = st.form_submit_button("Record conditioning", type="primary")
+    if go_:
+        def save():
+            with tx() as t:
+                b = fresh_batch(t, r)
+                log_event(t, b, "Conditioning", d, {"target_temp_c": temp}, notes=notes)
+                t.update("production_batches", b["id_batch"], {"stage": "Conditioning"})
+        act(save, "Conditioning recorded.")
+
+
+def form_transfer(r, kind):
+    free = vessel_options(r, r["volume"])
+    if not free:
+        st.warning(f"No free tank fits {fmt(r['volume'])} L.")
+        return
+    with st.form(f"tr_{r['id_batch']}_{len(batch_events(r['id_batch']))}"):
+        c = st.columns([1, 1.4, 1, 2])
+        d = c[0].date_input("Date", today())
+        to = c[1].selectbox(f"From {r['current_vessel'] or 'current tank'} to", list(free), format_func=free.get, index=None, placeholder="Choose a tank")
+        loss = c[2].number_input("Loss, L", min_value=0.0, step=1.0)
+        notes = c[3].text_input("Notes")
+        go_ = st.form_submit_button("Record transfer", type="primary")
+    if go_:
+        act(lambda: record_transfer(r, d, to, loss, notes), f"Moved to {to}. {r['current_vessel']} now needs cleaning." if r["current_vessel"] else f"Moved to {to}.")
+
+
+@st.fragment
+def form_kegging(r, kind):
+    bid = r["id_batch"]
+    if r["volume"] <= 0:
+        st.info("There is no beer left in this batch to keg.")
+        return
+    p = T("composite_products")
+    p = p[((p["recipe_id"] == r["recipe_id"]) & (p["recipe_id"] != "")) | (p["recipe_name"] == r["recipe_name"])]
+    p = p[p["status"].str.lower() != "inactive"]
+    if p.empty:
+        st.info(f"No product uses {r['recipe_name']} yet. Create one in Products, for example a 20 L KeyKeg.")
+        return
+    by = {x["id_composite"]: x for x in p.to_dict("records")}
+    c = st.columns([2, 1, 1.4, 1])
+    cid = pick_in(c[0], "Product", by, f"kp_{bid}", lambda i: by[i]["name"])
+    per = product_bom(cid)[0]
+    fit = int((r["volume"] + 1e-6) // per) if per else 0
+    units = c[1].number_input("Units", min_value=1, value=max(fit, 1), step=1, key=f"ku_{bid}_{cid}_{r['volume']:g}", help=f"{fmt(r['volume'])} L fill {fit} units")
+    wh = pick_in(c[2], "Warehouse", warehouses(), f"kw_{bid}")
+    d = c[3].date_input("Date", today(), key=f"kd_{bid}")
+    notes = st.text_input("Notes", key=f"kn_{bid}_{r['volume']:g}")
+    plan = kegging_plan(r, cid, units)
+    over = plan["liters"] > r["volume"] + 1e-6
+    st.write(f"Uses **{fmt(plan['liters'])} L** of {fmt(r['volume'])} L. Cost **{money(plan['unit_cost'], 2)}** per {by[cid]['output_unit'] or 'unit'}, beer and packaging.")
+    if over:
+        st.warning("That is more beer than the tank holds.")
+    if plan["lines"]:
+        table(pd.DataFrame([{"n": x["row"]["name"], "q": to_stock(x["qty"], x["unit"], x["row"]["unit"], x["row"]["name"]), "h": x["row"]["stock"], "u": x["row"]["unit"]} for x in plan["lines"]]), {"n": ("Packaging", "t"), "q": ("Needs", "n1"), "h": ("In stock", "n1"), "u": ("Unit", "t")})
+    if plan["unknown"]:
+        st.warning("Not registered in Ingredients, so stock and cost won't include: " + ", ".join(plan["unknown"]))
+    if st.button("Record kegging", type="primary", key=f"kgo_{bid}", disabled=over):
+        act(lambda: record_kegging(r, d, by[cid], float(units), wh, notes), lambda _: f"{plural(units, 'unit')} added to {wh}.")
+
+
+@st.fragment
+def form_finish(r, kind):
+    bid, rem = r["id_batch"], r["volume"]
+    st.write(f"**{fmt(rem)} L** left in {r['current_vessel'] or 'the tank'}.")
+    mode = st.radio("What happens to it?", list(FINISH), format_func=FINISH.get, key=f"fm_{bid}") if rem > 0 else "loss"
+    c = st.columns([1, 1, 1.4, 2])
+    d = c[0].date_input("Date", today(), key=f"fd_{bid}")
+    loss, serving = rem, None
+    if mode != "loss":
+        loss = c[1].number_input("Loss, L", min_value=0.0, max_value=float(rem), step=1.0, key=f"fl_{bid}_{rem:g}")
+    if mode == "serve":
+        free = vessel_options(r, rem - loss, "serv") or vessel_options(r, rem - loss)
+        if r["current_vessel"]:
+            free = {**free, r["current_vessel"]: f"{r['current_vessel']} (serve from this tank)"}
+        serving = pick_in(c[2], "Serving tank", free, f"fs_{bid}", free.get)
+    notes = c[3].text_input("Notes", key=f"fn_{bid}_{rem:g}")
+    if st.button("Record loss" if mode == "keep" else "Finish batch", type="primary", key=f"fgo_{bid}"):
+        act(lambda: record_finish(r, d, mode, loss, serving, notes), "Loss recorded. The batch stays active." if mode == "keep" else f"Batch #{bid} finished.")
+
+
+def batch_readings(r):
+    rd = readings(r["id_batch"]).iloc[::-1]
+    table(rd, {"event_date": ("When", "time"), "gravity": ("Gravity, °P", "n2"), "temp": ("Temperature, °C", "n1"), "pressure": ("Pressure, bar", "n2"), "ph": ("pH", "n2"), "notes": ("Notes", "t")}, empty="No readings yet. Add one in Add action.")
+    if len(rd):
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            by = {x["id_prod_event"]: f"{x['event_date']:%Y-%m-%d %H:%M}" + (f", {fmt(x['gravity'], 2)} °P" if x["gravity"] == x["gravity"] else "") for x in rd.to_dict("records")}
+            e = pick("Reading to delete", by, f"rdel_{r['id_batch']}", by.get)
+            if confirm("Delete reading", f"Delete the reading of {by[e]}?", f"rdx_{r['id_batch']}", "Delete", icon=":material/delete:"):
+                def go_():
+                    with tx() as t:
+                        t.delete("production_events", e)
+                act(go_, "Reading deleted.")
+
+
+def batch_manage(r):
+    bid = r["id_batch"]
+    a, b = st.columns(2, gap="large")
+    with a:
+        brewed = num(r["brewed_volume_l"]) > 0
+        with st.form(f"bm_{bid}"):
+            h("Batch details")
+            code = st.text_input("Batch code", r["batch_code"], max_chars=50)
+            pd_ = st.date_input("Planned date", as_date(r["planned_date"], today()))
+            if brewed:
+                c = st.columns(3)
+                bv = c[0].number_input("Brewed volume, L", min_value=0.0, value=num(r["brewed_volume_l"]), step=1.0)
+                og = c[1].number_input("OG, °P", min_value=0.0, value=num(r["og"]), step=0.1)
+                ef = c[2].number_input("Efficiency, %", min_value=0.0, max_value=100.0, value=min(num(r["efficiency"]), 100.0), step=0.5)
+            else:
+                pv = st.number_input("Planned volume, L", min_value=0.0, value=num(r["planned_volume_l"]), step=10.0)
+            notes = st.text_area("Notes", r["notes"])
+            go_ = st.form_submit_button("Save details", type="primary")
+        if go_:
+            def save():
+                c_ = code.strip() or bid
+                dup = T("production_batches")
+                if ((dup["batch_code"] == c_) & (dup["id_batch"] != bid)).any():
+                    raise UserError("Another batch already uses this code.")
+                d = {"batch_code": c_, "planned_date": pd_, "notes": notes}
+                with tx() as t:
+                    b_ = fresh_batch(t, r)
+                    if brewed:
+                        # corrige o volume no tanque pela mesma diferença, sem apagar o que já foi envasado
+                        d.update(brewed_volume_l=bv, og=og, efficiency=ef, volume_remaining_l=max(b_["volume"] + bv - num(b_["brewed_volume_l"]), 0))
+                    else:
+                        d.update(planned_volume_l=pv, volume_remaining_l=pv)
+                    t.update("production_batches", bid, d)
+                    t.touched.add("calendar_events")
+                    t.c.execute(text("UPDATE calendar_events SET start_date = :d, end_date = :d WHERE batch_id = :b AND event_type = 'Production'"), {"d": pd_, "b": bid})
+            act(save, "Batch updated.")
+    with b:
+        h("Undo")
+        u = undo_info(bid)
+        if u is None:
+            st.caption("Nothing to undo. Actions recorded in the old version can't be undone here, except a brew with nothing after it.")
+        else:
+            st.write(f"Last action: **{u['event_type']}** on {day(u['event_date'])}.")
+            if confirm(f"Undo {u['event_type'].lower()}", "This returns the materials to stock and puts the batch back to how it was before.", f"undo_{bid}", "Undo it", icon=":material/undo:"):
+                act(lambda: undo_last(r), lambda k: f"{k} undone.")
+        ev = batch_events(bid)
+        cs = T("production_consumptions")
+        orphan = cs[(cs["batch_id"] == bid) & cs["meta"].str.contains(r'"event"\s*:\s*"Brew"', regex=True)]
+        if len(orphan) and not (ev["event_type"].str.lower() == "brew").any():
+            h("Recover stock")
+            st.write(f"{len(orphan)} material lines belong to a brew that was deleted in an older version.")
+            if confirm("Return them to stock", "This adds the quantities back to stock and deletes the leftover lines.", f"orph_{bid}", "Return to stock"):
+                def rec():
+                    idx = ing_index()
+                    with tx() as t:
+                        move_stock(t, [(idx[norm(x["ingredient_name"])], convert(num(x["quantity"]), x["unit"], idx[norm(x["ingredient_name"])]["unit"]) or 0) for x in orphan.to_dict("records") if norm(x["ingredient_name"]) in idx],
+                                   reason="Recovery (orphaned Brew)", source=f"Batch #{bid} (Recovery)", batch_id=bid)
+                        for i in orphan["id_consumption"]:
+                            t.delete("production_consumptions", i)
+                act(rec, "Stock recovered.")
+        h("Cancel batch")
+        if len(ev):
+            st.caption("A batch with recorded actions can't be cancelled. Undo the actions first.")
+        else:
+            why = st.text_input("Reason", max_chars=200, key=f"cxr_{bid}")
+            if confirm("Cancel batch", f"Cancel batch #{bid}?", f"cx_{bid}", "Cancel it"):
+                def cx():
+                    if not why.strip():
+                        raise UserError("Write the reason for cancelling.")
+                    with tx() as t:
+                        b_ = fresh_batch(t, r)
+                        log_event(t, b_, "Cancel Order", now(), {"reason": why}, to="", notes=why, undo=False)
+                        t.update("production_batches", bid, {"status": "Cancelled", "stage": "Cancelled", "current_vessel": "", "cancelled_reason": why, "cancelled_by": t.user, "cancelled_at": now()})
+                        t.touched.add("calendar_events")
+                        t.c.execute(text("DELETE FROM calendar_events WHERE batch_id = :b AND event_type = 'Production'"), {"b": bid})
+                act(cx, "Batch cancelled.")
+
+
+def new_batch():
+    if locked("plan a batch"):
+        return
+    rec = T("recipes")
+    if rec.empty:
+        st.info("Create a recipe first, in Recipes.")
+        return
+    by = {r["id_recipe"]: r for r in rec.sort_values("name").to_dict("records")}
+    rid = pick("Beer", by, "nb_recipe", lambda i: f"{by[i]['name']}" + (f", {by[i]['style']}" if by[i]["style"] else ""))
+    r, br = by[rid], T("breweries")
+    bn = dict(zip(br["id_brewery"], br["name"]))
+    eq = T("equipment")
+    sysm = eq.loc[eq["type"].str.contains("brew|kettle|system|pilot", case=False, regex=True), "name"].tolist()
+    with st.form(f"nb_{rid}"):
+        c = st.columns(3)
+        d = c[0].date_input("Planned brew date", today())
+        vol = c[1].number_input("Planned volume, L", min_value=1.0, value=max(num(r["batch_volume"], 1000), 1.0), step=10.0)
+        code = c[2].text_input("Batch code", placeholder="Leave empty to use the batch number", max_chars=50)
+        c = st.columns(3)
+        loc = c[0].selectbox("Brewery", list(bn), format_func=bn.get, index=list(bn).index(r["brewery_id"]) if r["brewery_id"] in bn else (0 if bn else None))
+        bh = c[1].selectbox("Brewhouse", sysm, index=0 if sysm else None, accept_new_options=True, placeholder="Choose or type a name")
+        notes = c[2].text_input("Notes")
+        go_ = st.form_submit_button("Plan batch", type="primary")
+    if go_:
+        def save():
+            code_ = code.strip()
+            if code_ and (T("production_batches")["batch_code"] == code_).any():
+                raise UserError("Another batch already uses this code.")
+            with tx() as t:
+                b = t.insert("production_batches", {"batch_code": code_, "recipe_id": rid, "recipe_name": r["name"], "brewery_id": loc, "planned_date": d, "planned_volume_l": vol, "volume_remaining_l": vol, "brewhouse": bh or "",
+                                                    "status": "Planned", "stage": "Production Order", "current_vessel": "", "loss_l": 0, "notes": notes, "created_by": t.user})
+                if not code_:
+                    t.update("production_batches", b, {"batch_code": b})
+                t.insert("calendar_events", {"title": f"Production: {r['name']}", "event_type": "Production", "start_date": d, "end_date": d, "equipment": bh or "", "batch_id": b, "notes": notes, "created_by": t.user})
+            return b
+
+        def after(b):
+            st.session_state["_goto_batch"] = b
+        act(save, lambda b: f"Batch #{b} planned.", after)
+    cost, bad = recipe_cost(rid)
+    if num(r["batch_volume"]):
+        st.caption(f"The recipe makes {fmt(r['batch_volume'])} L and costs {money(cost)} in materials at today's prices.")
+    if bad:
+        st.warning("These recipe ingredients aren't registered in Ingredients: " + ", ".join(bad))
+
+
+def finished_batches():
+    b = batches()
+    b = b[~b["active"]].assign(_s=lambda x: x["finished_date"].fillna(x["cancelled_at"]).fillna(x["planned_date"])).sort_values("_s", ascending=False)
+    if b.empty:
+        st.info("Finished and cancelled batches appear here.")
+        return
+    cost = T("production_consumptions").groupby("batch_id")["total_cost"].sum()
+    b = b.assign(cost=lookup(b["id_batch"], cost))
+    q = st.text_input("Search", placeholder="Beer or batch code", key="fin_q")
+    if q:
+        b = b[b["label"].str.contains(q, case=False, regex=False)]
+    table(b, {"label": ("Batch", "t"), "planned_date": ("Brewed", "date"), "finished_date": ("Finished", "date"), "brewed_volume_l": ("Brewed, L", "n0"), "loss_l": ("Loss, L", "n0"), "og": ("OG, °P", "n1"), "cost": (f"Materials, {CUR}", "n0"), "status": ("Status", "t"), "cancelled_reason": ("Reason", "t")})
+    if len(b):
+        by = {r["id_batch"]: r for r in b.to_dict("records")}
+        i = pick("Open batch", by, "fin_sel", lambda i: by[i]["label"])
+        batch_header(by[i])
+        batch_overview(by[i])
+
+
+# ---------- Receitas ----------
+STYLES = ["Pilsner", "Helles", "Märzen", "Kellerbier", "Zwickl", "Vienna Lager", "Dunkel", "Bock", "Weizen", "Dunkelweizen", "Pale Ale", "IPA", "DIPA", "Bitter", "ESB", "Porter", "Stout", "Imperial Stout", "Saison", "Belgian Ale", "Berliner Weisse", "Sour", "Other"]
+
+
+def page_recipes():
+    need("recipes", "recipe_items", "ingredients", "breweries", "composite_products", "production_batches")
+    title("Recipes")
+    sec = sections("rec_sec", ["Library", "New recipe", "Import", "Compare"])
+    if sec == "Library":
+        recipe_library()
+    elif sec == "New recipe":
+        if not locked("create a recipe"):
+            recipe_form(None, st.session_state.get("rec_clone"))
+    elif sec == "Import":
+        recipe_import()
+    else:
+        recipe_compare()
+
+
+def recipe_library():
+    df = T("recipes")
+    if df.empty:
+        st.info("No recipes yet. Create the first one in New recipe.")
+        return
+    edit = st.session_state.get("rec_edit")
+    if edit in set(df["id_recipe"]) and can_write():
+        recipe_form(edit)
+        return
+    c = st.columns([2, 1])
+    q = c[0].text_input("Search", placeholder="Name or style", key="rec_q")
+    s = pick_in(c[1], "Style", ["All", *sorted(x for x in df["style"].unique() if x)], "rec_style")
+    v = df
+    if q:
+        v = v[(v["name"] + " " + v["style"]).str.contains(q, case=False, regex=False)]
+    if s != "All":
+        v = v[v["style"] == s]
+    if v.empty:
+        st.caption("No recipe matches.")
+        return
+    by = {r["id_recipe"]: r for r in v.sort_values("name").to_dict("records")}
+    rid = pick("Recipe", by, "rec_sel", lambda i: by[i]["name"] + (f", {by[i]['style']}" if by[i]["style"] else ""))
+    r = by[rid]
+    cost, bad = recipe_cost(rid)
+    vol = num(r["batch_volume"])
+    c = st.columns(6)
+    for col, (k, x) in zip(c, [("OG", f"{fmt(r['og'], 1)} °P"), ("FG", f"{fmt(r['fg'], 1)} °P"), ("ABV", f"{fmt(abv(r['og'], r['fg']), 1)} %"), ("IBU", fmt(r["ibus"]) or "0"), ("Batch", f"{fmt(vol)} L"), ("Cost per liter", money(cost / vol, 2) if vol else "Unknown")]):
+        col.metric(k, x)
+    ing = Ing()
+    a, b = st.columns([3, 2], gap="large")
+    with a:
+        h("Ingredients")
+        it = recipe_items(rid)
+        ids = [ing.key(n) for n in it["ingredient_name"]]
+        cst = [(convert(num(q), u, ing.unit(i)) or 0) * ing.cost(i) for q, u, i in zip(it["quantity"], it["unit"], ids)]
+        stk = [f"{fmt(ing.by[i]['stock'])} {ing.unit(i)}" if i in ing.by else "Not registered" for i in ids]
+        table(it.assign(c=cst, s=stk), {"ingredient_name": ("Ingredient", "t"), "quantity": ("Qty", "n2"), "unit": ("Unit", "t"), "s": ("In stock", "t"), "c": (f"Cost, {CUR}", "n0")}, empty="This recipe has no ingredients.")
+    with b:
+        e = num(r["ebc"])
+        h("About")
+        st.html(f"<div style='display:flex;gap:.6rem;align-items:center;color:{INK}'><span style='width:2.6rem;height:2.6rem;border-radius:50%;background:{beer_color(e)};border:1px solid {INK}'></span><span>{fmt(e) or 'No'} EBC<br><span style='color:{MUTED}'>{esc(r['brewery_name'])}{', ' if r['brewery_name'] else ''}{fmt(r['efficiency'])} % efficiency</span></span></div>")
+        if r["description"]:
+            st.text(r["description"])
+    if can_write():
+        with st.container(horizontal=True):
+            if st.button("Plan a batch", type="primary", icon=":material/event:"):
+                st.session_state.update(_goto_new=rid)
+                st.switch_page(PAGES["production"])
+            if st.button("Edit", icon=":material/edit:", key="rec_editb"):
+                clear_lines(f"rec_{rid}")
+                st.session_state["rec_edit"] = rid
                 st.rerun()
+            if st.button("Duplicate", icon=":material/content_copy:"):
+                clear_lines("rec_new")
+                st.session_state.update(rec_clone=rid, _goto_rec="New recipe")
+                st.rerun()
+            used = (T("production_batches").query("recipe_id == @rid")["status"].str.lower().isin(CLOSED) == False).sum()  # noqa: E712
+            if confirm("Delete", f"Delete {r['name']} and its ingredient list? Batches already brewed stay in the history.", f"rdel_{rid}", "Delete recipe", icon=":material/delete:", disabled=bool(used), help="An active batch uses this recipe" if used else None):
+                def go_():
+                    with tx() as t:
+                        t.delete_where("recipe_items", "recipe_id", rid)
+                        t.delete("recipes", rid)
+                act(go_, f"{r['name']} deleted.")
 
-        st.markdown("</div>", unsafe_allow_html=True)
-        
-        # PRÓXIMAS ATIVIDADES
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📋 Upcoming Activities")
-        
-        events_df = data.get("calendar_events", pd.DataFrame())
-        if not events_df.empty:
-            events_df = events_df.copy()
-            if "start_date" in events_df.columns:
-                events_df["start_date"] = pd.to_datetime(events_df["start_date"])
-                upcoming_events = events_df[events_df["start_date"] >= pd.Timestamp(today.date())].sort_values("start_date").head(5)
-                
-                if len(upcoming_events) > 0:
-                    for _, event in upcoming_events.iterrows():
-                        col_a1, col_a2, col_a3 = st.columns([3, 2, 1])
-                        with col_a1:
-                            st.write(f"**{event['title']}**")
-                            if pd.notna(event.get("notes")) and event["notes"]:
-                                st.caption(event["notes"][:50] + "..." if len(event["notes"]) > 50 else event["notes"])
-                        with col_a2:
-                            event_date = event["start_date"].date()
-                            days_until = (event_date - today.date()).days
-                            if days_until == 0:
-                                st.write("**Today**")
-                            elif days_until == 1:
-                                st.write("**Tomorrow**")
-                            else:
-                                st.write(f"In **{days_until} days**")
-                        with col_a3:
-                            st.write(f"_{event.get('event_type', 'Event')}_")
-                        st.markdown("---")
-                else:
-                    st.info("No upcoming events scheduled")
-            else:
-                st.info("No events with dates")
+
+@st.fragment
+def recipe_form(rid, clone=None):
+    src = rid or clone
+    df = T("recipes").set_index("id_recipe")
+    r = df.loc[src].to_dict() if src in df.index else {}
+    k = f"rec_{rid}" if rid else f"rec_new_{clone or ''}"
+    if rid:
+        h(f"Edit {r['name']}")
+    c = st.columns([2, 1.4, 1.6])
+    name = c[0].text_input("Name", r.get("name", "") + (" (copy)" if clone and not rid else ""), key=f"{k}_n")
+    styles = list(dict.fromkeys([*STYLES, *[s for s in df["style"] if s]]))
+    style = c[1].selectbox("Style", styles, index=styles.index(r["style"]) if r.get("style") in styles else 0, accept_new_options=True, key=f"{k}_s")
+    br = T("breweries")
+    bn = dict(zip(br["id_brewery"], br["name"]))
+    bid = c[2].selectbox("Brewery", list(bn), format_func=bn.get, index=list(bn).index(r["brewery_id"]) if r.get("brewery_id") in bn else (0 if bn else None), key=f"{k}_b")
+    c = st.columns(6)
+    g = lambda col, lab, kk, dv, stp, mx=None: col.number_input(lab, min_value=0.0, max_value=mx, value=num(r.get(kk), dv), step=stp, key=f"{k}_{kk}")  # noqa: E731
+    vol, eff = g(c[0], "Batch, L", "batch_volume", 1000.0, 10.0), g(c[1], "Efficiency, %", "efficiency", 85.0, 1.0, 100.0)
+    og, fg = g(c[2], "OG, °P", "og", 12.0, 0.1, 45.0), g(c[3], "FG, °P", "fg", 2.5, 0.1, 30.0)
+    ibu, ebc = g(c[4], "IBU", "ibus", 25.0, 1.0), g(c[5], "Color, EBC", "ebc", 8.0, 1.0)
+    desc = st.text_area("Description", r.get("description", ""), key=f"{k}_d", height=90)
+    ing = Ing()
+    init = [{"item": ing.key(x["ingredient_name"]), "qty": num(x["quantity"]), "unit": x["unit"]} for x in recipe_items(src).to_dict("records")] if src else None
+    # quantidades ficam na unidade do cadastro do ingrediente
+    for x in init or []:
+        q = convert(x["qty"], x["unit"], ing.unit(x["item"])) if x["item"] in ing.by else None
+        if q is not None:
+            x["qty"] = round(q, 4)
+    h("Ingredients")
+
+    def hint(i, q):
+        return (f"{money(q * ing.cost(i), 2)}." if q else "", False) if i in ing.by else ("not registered in Ingredients", True)
+    ls = lines(k, ing.opts, ing.label, ing.unit, init, hint=hint)
+    cost = sum(x["qty"] * ing.cost(x["item"]) for x in ls)
+    st.write(f"**{fmt(abv(og, fg), 1)} %** ABV. Materials **{money(cost)}**" + (f", **{money(cost / vol, 2)}** per liter." if vol else "."))
+    with st.container(horizontal=True):
+        if st.button("Save recipe", type="primary", key=f"{k}_go"):
+            d = {"name": name, "style": style, "batch_volume": vol, "efficiency": eff, "og": og, "fg": fg, "ibus": ibu, "ebc": ebc, "description": desc, "brewery_id": bid, "brewery_name": bn.get(bid, "")}
+
+            def after(i):
+                clear_lines(k)
+                st.session_state.update(rec_edit=None, rec_clone=None, _goto_rec="Library", _rec_sel=i)
+            act(lambda: save_recipe(rid, d, [{"name": ing.by[x["item"]]["name"] if x["item"] in ing.by else x["item"][1:], "qty": x["qty"], "unit": x["unit"]} for x in ls]), f"{name} saved.", after)
+        if (rid or clone) and st.button("Discard changes", key=f"{k}_cx"):
+            clear_lines(k)
+            st.session_state.update(rec_edit=None, rec_clone=None, _goto_rec="Library", **({"_rec_sel": src} if src else {}))
+            st.rerun()
+
+
+def recipe_import():
+    if locked("import recipes"):
+        return
+    st.write("Upload an Excel or CSV file with one recipe per row, then match the columns. Ingredients are added later, in each recipe.")
+    up = st.file_uploader("Recipe file", type=["xlsx", "csv"], key=f"ri_{st.session_state.get('ri_n', 0)}")
+    if not up:
+        return
+    try:
+        df = pd.read_csv(up, sep=None, engine="python") if up.name.lower().endswith(".csv") else pd.read_excel(up)
+    except Exception:
+        st.error("This file can't be read. Save it again as .xlsx or .csv and retry.")
+        return
+    st.dataframe(df.head(), hide_index=True)
+    fields = {"name": "Name", "style": "Style", "batch_volume": "Batch, L", "og": "OG, °P", "fg": "FG, °P", "ibus": "IBU", "ebc": "EBC", "efficiency": "Efficiency, %", "description": "Description"}
+    low = {str(c).lower().strip(): c for c in df.columns}
+    c, m = st.columns(3), {}
+    for i, (f, lab) in enumerate(fields.items()):
+        opts = [None, *df.columns]
+        guess = low.get(f) or low.get(f.rstrip("s")) or low.get(lab.split(",")[0].lower())
+        m[f] = c[i % 3].selectbox(lab + (" (required)" if i < 5 else ""), opts, index=opts.index(guess) if guess in opts else 0, format_func=lambda x: "Not in the file" if x is None else str(x), key=f"rim_{f}")
+    if st.button("Import recipes", type="primary"):
+        def save():
+            if any(m[f] is None for f in list(fields)[:5]):
+                raise UserError("Match all the required columns.")
+            have = {norm(x) for x in T("recipes")["name"]}
+            rows = []
+            for r in df.to_dict("records"):
+                if not txt(r[m["name"]]) or norm(r[m["name"]]) in have:
+                    continue
+                d = {f: (txt(r[c_]) if f in {"name", "style", "description"} else num(r[c_])) for f, c_ in m.items() if c_ is not None}
+                rows.append({**d, "abv": round(abv(d["og"], d["fg"]), 2)})
+            if not rows:
+                raise UserError("Nothing to import. These recipes already exist or have no name.")
+            with tx() as t:
+                t.insert_many("recipes", rows)
+            return len(rows)
+        act(save, lambda n: f"{plural(n, 'recipe')} imported.", lambda _: st.session_state.update(ri_n=st.session_state.get("ri_n", 0) + 1))
+
+
+def recipe_compare():
+    df = T("recipes")
+    if df.empty:
+        st.info("Create recipes to compare them.")
+        return
+    ci = [recipe_cost(i) for i in df["id_recipe"]]
+    df = df.assign(abv=[abv(a, b) for a, b in zip(df["og"], df["fg"])], cost=[c for c, _ in ci], miss=[", ".join(b) for _, b in ci])
+    df["cpl"] = df["cost"] / df["batch_volume"].where(df["batch_volume"] > 0)
+    df["bugu"] = df["ibus"] / (df["og"].where(df["og"] > 0) * 4.04)
+    table(df.sort_values("cpl", ascending=False), {"name": ("Recipe", "t"), "style": ("Style", "t"), "og": ("OG, °P", "n1"), "fg": ("FG, °P", "n1"), "abv": ("ABV, %", "n1"), "ibus": ("IBU", "n0"), "bugu": ("BU:GU", "n2"), "ebc": ("EBC", "n0"), "batch_volume": ("Batch, L", "n0"), "cost": (f"Materials, {CUR}", "n0"), "cpl": (f"{CUR} per L", "n2"), "miss": ("Not registered", "t")})
+    v = df[df["cpl"].notna()].nlargest(15, "cpl")
+    if len(v):
+        h(f"Materials per liter, {CUR}")
+        hbar(v["name"], v["cpl"], "rc_cost", CUR, 2)
+
+
+# ---------- Ingredientes ----------
+CATS = ["Fermentable", "Hops", "Yeast", "Packaging", "Process", "Spice", "Fruit", "Other"]
+UNITS = ["kg", "g", "L", "mL", "unit", "pkg", "lb", "oz"]
+
+
+def page_ingredients():
+    need("ingredients", "stock_movements", "suppliers", "recipe_items", "composite_product_items")
+    title("Ingredients")
+    sec = sections("ing_sec", ["Stock", "Add ingredient", "Adjust stock", "History", "Value"])
+    {"Stock": ing_stock, "Add ingredient": lambda: None if locked("add an ingredient") else ing_form(None), "Adjust stock": ing_adjust, "History": ing_history, "Value": ing_value}[sec]()
+
+
+def ing_stock():
+    df = ingredients()
+    if df.empty:
+        st.info("No ingredients yet. Add the first one in Add ingredient.")
+        return
+    c = st.columns([2, 1.3, 1.3, 1], vertical_alignment="bottom")
+    q = c[0].text_input("Search", placeholder="Name, manufacturer or lot", key="ing_q")
+    cat = pick_in(c[1], "Category", ["All", *sorted(x for x in df["category"].unique() if x)], "ing_cat")
+    sup = pick_in(c[2], "Supplier", ["All", *sorted(x for x in df["supplier_name"].unique() if x)], "ing_sup")
+    low = c[3].toggle("Below minimum", key="ing_low")
+    v = df
+    if q:
+        v = v[(v["name"] + " " + v["manufacturer"] + " " + v["lot_number"]).str.contains(q, case=False, regex=False)]
+    if cat != "All":
+        v = v[v["category"] == cat]
+    if sup != "All":
+        v = v[v["supplier_name"] == sup]
+    if low:
+        v = v[v["low"]]
+    c = st.columns(3)
+    c[0].metric("Items", len(v))
+    c[1].metric("Stock value", money(v["value"].sum()))
+    c[2].metric("Below minimum", int(v["low"].sum()))
+    state = ["Negative" if s < 0 else "Out" if s == 0 else "Low" if lo else "OK" for s, lo in zip(v["stock"], v["low"])]
+    spec = {"name": ("Ingredient", "t"), "manufacturer": ("Manufacturer", "t"), "category": ("Category", "t"), "stock": ("Stock", "n2"), "unit": ("Unit", "t"), "low_stock_threshold": ("Minimum", "n1"), "state": ("Level", "t"), "cost": (f"{CUR} per unit", "n2"), "value": (f"Value, {CUR}", "n0"), "lot_number": ("Lot", "t"), "expiry_date": ("Expires", "date")}
+    v = v.assign(state=state).sort_values(["category", "name"])
+    table(v, spec, empty="No ingredient matches.")
+    if len(v):
+        csv_button(v[list(spec)], "ingredient_stock.csv", "ing_csv")
+        if can_write():
+            by = {r["id_ingredient"]: r for r in v.to_dict("records")}
+            ing = Ing()
+            i = pick("Edit an ingredient", [None, *by], "ing_edit", lambda x: "Choose" if x is None else ing.label(x))
+            if i:
+                ing_form(i)
+
+
+def ing_form(iid):
+    r = ingredients().set_index("id_ingredient").loc[iid].to_dict() if iid else {}
+    sup = T("suppliers")
+    sn = dict(zip(sup["id_supplier"], sup["name"]))
+    cats = list(dict.fromkeys([*CATS, *[c for c in T("ingredients")["category"] if c]]))
+    units = list(dict.fromkeys([*UNITS, *([r["unit"]] if r.get("unit") else [])]))
+    cur_sup = r.get("supplier_id") if r.get("supplier_id") in sn else next((i for i, n in sn.items() if norm(n) == norm(r.get("supplier_name"))), None)
+    with st.form(f"ing_{iid}_{st.session_state.get('ing_n', 0)}"):
+        c = st.columns(3)
+        name = c[0].text_input("Name", r.get("name", ""))
+        mfg = c[1].text_input("Manufacturer", r.get("manufacturer", ""))
+        s = c[2].selectbox("Supplier", list(sn), format_func=sn.get, index=list(sn).index(cur_sup) if cur_sup else None, placeholder="Choose")
+        c = st.columns(4)
+        cat = c[0].selectbox("Category", cats, index=cats.index(r["category"]) if r.get("category") in cats else 0, accept_new_options=True)
+        unit = c[1].selectbox("Unit", units, index=units.index(r["unit"]) if r.get("unit") in units else 0, help="Changing between kg and g, or L and mL, converts the stock, the minimum and the cost" if iid else None)
+        mini = c[2].number_input("Minimum stock", min_value=0.0, value=num(r.get("low_stock_threshold")), step=1.0)
+        alpha = c[3].number_input("Alpha acid, %", min_value=0.0, max_value=100.0, value=min(num(r.get("alpha_acid")), 100.0), step=0.1, help="For hops")
+        c = st.columns(4)
+        lot = c[0].text_input("Lot", r.get("lot_number", ""))
+        exp = c[1].date_input("Expires", as_date(r.get("expiry_date")), help="Leave empty if it doesn't expire")
+        if iid:
+            c[2].metric("Cost from purchases", money(r["unit_cost"] if r["unit_cost"] == r["unit_cost"] else 0, 2))
+            man = c[3].number_input("Manual cost", min_value=0.0, value=num(r["unit_cost_manual"], None) if num(r["use_manual_cost"]) > 0 else None, step=0.1, placeholder="Use cost from purchases", help="When filled, this replaces the calculated cost everywhere")
         else:
-            st.info("No events in calendar")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with col_right:
-        # ALERTAS
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("🔔 Today's Alerts")
-        
-        alerts = get_alerts()
-        
-        if alerts:
-            for alert in alerts:
-                alert_class = f"alert-box alert-{alert['type']}"
-                st.markdown(f"""
-                <div class="{alert_class}" style="color:#000; font-weight:700;">
-                    <div style="display: flex; justify-content: space-between; align-items: start;">
-                        <div>
-                            <strong>{alert['title']}</strong>
-                            <p style="margin: 0.5rem 0 0 0;">{alert['message']}</p>
-                        </div>
-                        <small>{alert['time']}</small>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
+            qty = c[2].number_input("Stock you have now", min_value=0.0, step=1.0)
+            cost = c[3].number_input(f"Cost per unit, {CUR}", min_value=0.0, step=0.1, help="Starting cost. Purchases update it later")
+        notes = st.text_area("Notes", r.get("notes", ""), height=70)
+        go_ = st.form_submit_button("Save changes" if iid else "Add ingredient", type="primary")
+    if go_:
+        def save():
+            n = re.sub(r"\s+", " ", name).strip()
+            if not n:
+                raise UserError("Give the ingredient a name.")
+            df = T("ingredients")
+            if ((df["name"].map(norm) == norm(n)) & (df["id_ingredient"] != (iid or ""))).any():
+                raise UserError(f"{n} already exists. Use a different name.")
+            d = {"name": n, "manufacturer": mfg.strip(), "category": cat, "unit": unit, "low_stock_threshold": mini, "alpha_acid": alpha, "lot_number": lot, "expiry_date": exp, "supplier_id": s, "supplier_name": sn.get(s, ""), "notes": notes}
+            with tx() as t:
+                if not iid:
+                    i = t.insert("ingredients", {**d, "stock": 0, "unit_cost": cost, "use_manual_cost": 0, "status": "Active"})
+                    move_stock(t, [({**d, "id_ingredient": i}, qty)], reason="Opening Stock", source="Opening Balance", ref_table="ingredients", ref_id=i)
+                    return n
+                d.update(use_manual_cost=1 if man else 0, unit_cost_manual=man or None, manual_cost_updated=now() if man else None)
+                if unit != r["unit"]:
+                    f = convert(1, r["unit"], unit)
+                    if f:
+                        cur = t.get("ingredients", iid)
+                        d.update(stock=num(cur["stock"]) * f, unit_cost=num(cur["unit_cost"]) / f)
+                        if mini == num(r["low_stock_threshold"]):
+                            d["low_stock_threshold"] = mini * f
+                        if man and man == num(r["unit_cost_manual"]):
+                            d["unit_cost_manual"] = man / f
+                t.update("ingredients", iid, d)
+                t.rename(r["name"], n, "recipe_items.ingredient_name", "purchase_order_items.ingredient", "stock_movements.ingredient_name", "production_consumptions.ingredient_name")
+                if r["name"] != n:
+                    t.touched.add("composite_product_items")
+                    t.c.execute(text("UPDATE composite_product_items SET component_name = :n WHERE component_name = :o AND LOWER(COALESCE(component_type, '')) <> 'beer'"), {"n": n, "o": r["name"]})
+            return n
+        act(save, lambda n: f"{n} saved.", lambda _: st.session_state.update(ing_n=st.session_state.get("ing_n", 0) + 1))
+    if iid:
+        k = norm(r["name"])
+        rec = T("recipe_items")
+        rec = rec[rec["ingredient_name"].map(norm) == k]
+        pro = T("composite_product_items")
+        pro = pro[(pro["component_name"].map(norm) == k) & (pro["component_type"].str.lower() != "beer")]
+        used = len(rec) + len(pro)
+        if confirm("Delete ingredient", f"Delete {r['name']}? Its stock history stays.", f"idel_{iid}", "Delete", icon=":material/delete:", disabled=bool(used), help="Used in a recipe or product. Remove it there first" if used else None):
+            def go2():
+                with tx() as t:
+                    t.delete("ingredients", iid)
+            act(go2, f"{r['name']} deleted.")
+
+
+def ing_adjust():
+    if locked("adjust stock"):
+        return
+    ing = Ing()
+    if not ing.opts:
+        st.info("Add an ingredient first.")
+        return
+    i = pick("Ingredient", ing.opts, "adj_i", ing.label)
+    r = ing.by[i]
+    st.write(f"Stock now: **{fmt(r['stock'])} {r['unit']}**")
+    mode = st.radio("What are you recording?", ["Count", "Add", "Remove"], captions=["I counted it, set the stock to this number", "More came in, without a purchase", "Waste, sample or other use"], horizontal=True, key="adj_m")
+    step, f = step_for(r["unit"])
+    with st.form(f"adj_{i}_{mode}_{st.session_state.get('adj_n', 0)}"):
+        c = st.columns([1, 1, 2])
+        q = c[0].number_input(("Counted" if mode == "Count" else "Quantity") + f", {r['unit']}", min_value=0.0, value=max(r["stock"], 0.0) if mode == "Count" else 0.0, step=step, format=f)
+        d = c[1].date_input("Date", today())
+        notes = c[2].text_input("Reason")
+        go_ = st.form_submit_button("Save adjustment", type="primary")
+    if go_:
+        def save():
+            with tx() as t:
+                have = num(t.get("ingredients", i).get("stock"))
+                delta = q - have if mode == "Count" else (q if mode == "Add" else -q)
+                if abs(delta) < 1e-9:
+                    raise UserError("The stock already has this number." if mode == "Count" else "Enter a quantity.")
+                if mode == "Remove" and have + delta < -1e-9:
+                    raise UserError(f"You only have {fmt(have)} {r['unit']}.")
+                move_stock(t, [(r, delta)], reason="Stock Count" if mode == "Count" else "ADJUSTMENT", ref_table="manual", notes=notes, movement_date=d)
+            return delta
+        act(save, lambda x: f"{r['name']}: {'+' if x > 0 else ''}{fmt(x)} {r['unit']}.", lambda _: st.session_state.update(adj_n=st.session_state.get("adj_n", 0) + 1))
+
+
+def ing_history():
+    mv = T("stock_movements")
+    if mv.empty:
+        st.info("Purchases, brews, kegging and adjustments will show up here.")
+        return
+    c = st.columns([2, 1, 1.4])
+    names = c[0].multiselect("Ingredient", sorted(x for x in mv["ingredient_name"].unique() if x), key="mv_i")
+    di = c[1].selectbox("Direction", ["All", "IN", "OUT"], key="mv_d")
+    d0, d1 = period(c[2], "mv_p")
+    v = between(mv, "movement_date", d0, d1)
+    if names:
+        v = v[v["ingredient_name"].isin(names)]
+    if di != "All":
+        v = v[v["direction"].str.upper() == di]
+    v = v.iloc[::-1].sort_values("movement_date", ascending=False, kind="stable")
+    spec = {"movement_date": ("Date", "date"), "ingredient_name": ("Ingredient", "t"), "delta_qty": ("Change", "n2"), "unit": ("Unit", "t"), "reason": ("Reason", "t"), "source": ("From", "t"), "destination": ("To", "t"), "order_number": ("Order", "t"), "created_by": ("By", "t"), "notes": ("Notes", "t")}
+    table(v, spec, empty="No movement in this period.")
+    if len(v):
+        csv_button(v[list(spec)], "stock_history.csv", "mv_csv")
+        if can_write():
+            with st.expander("Delete a movement"):
+                st.write("Use this only for a wrong adjustment. Deleting a movement made by a purchase or a brew doesn't delete the purchase or the brew; for those, use Corrections in Purchases or Undo in Production.")
+                by = {r["id_stock_move"]: f"{day(r['movement_date'])}, {r['ingredient_name']}, {fmt(r['delta_qty'])} {r['unit']}, {r['reason']}" for r in v.head(300).to_dict("records")}
+                m = pick("Movement", by, "mv_del", by.get)
+                rev = st.checkbox("Also reverse its effect on the stock", True, key="mv_rev")
+                if confirm("Delete movement", by[m], "mv_x", "Delete", icon=":material/delete:"):
+                    def go_():
+                        with tx() as t:
+                            x = t.get("stock_movements", m)
+                            t.delete("stock_movements", m)
+                            r = ing_index().get(norm(x["ingredient_name"]))
+                            if rev and r:
+                                t.touched.add("ingredients")
+                                t.c.execute(text(f"UPDATE ingredients SET stock = COALESCE(stock, 0) - :d WHERE {t.db.pk['ingredients']} = :i"), {"d": num(x["delta_qty"]), "i": t.db.key("ingredients", r["id_ingredient"])})
+                    act(go_, "Movement deleted.")
+
+
+def ing_value():
+    df = ingredients()
+    if df.empty or df["value"].sum() <= 0:
+        st.info("Stock values appear once ingredients have stock and cost.")
+        return
+    a, b = st.columns(2, gap="large")
+    with a:
+        h(f"By category, {CUR}")
+        g = df.assign(category=df["category"].replace("", "No category")).groupby("category")["value"].sum().sort_values(ascending=False)
+        hbar(g.index, g, "iv_c", CUR)
+    with b:
+        h(f"Top 10 ingredients, {CUR}")
+        v = df.nlargest(10, "value")
+        hbar(v["name"], v["value"], "iv_t", CUR)
+    h("By manufacturer")
+    g = df.assign(manufacturer=df["manufacturer"].replace("", "Not set")).groupby("manufacturer", as_index=False).agg(items=("name", "count"), value=("value", "sum")).sort_values("value", ascending=False)
+    table(g, {"manufacturer": ("Manufacturer", "t"), "items": ("Items", "n0"), "value": (f"Value, {CUR}", "n0")})
+
+
+# ---------- Filtros de período ----------
+PERIODS = {"30 days": 30, "90 days": 90, "12 months": 365, "This year": "y", "All time": None, "Custom": "c"}
+
+
+def period(where, key, default="12 months"):
+    with where:
+        p = st.selectbox("Period", list(PERIODS), index=list(PERIODS).index(default), key=key)
+        v = PERIODS[p]
+        if v == "c":
+            r = st.date_input("From and to", (today() - timedelta(days=30), today()), key=f"{key}_c")
+            return (r[0], r[1]) if len(r) == 2 else (r[0] if r else today(), today())
+    if v == "y":
+        return date(today().year, 1, 1), date(today().year, 12, 31)
+    return (None, None) if v is None else (today() - timedelta(days=v), today())
+
+
+def between(df, col, d0, d1):
+    """Filtra por data, incluindo o último dia inteiro."""
+    if d0 is None:
+        return df
+    return df[(df[col] >= pd.Timestamp(d0)) & (df[col] < pd.Timestamp(d1) + pd.Timedelta(days=1))]
+
+
+# ---------- Compras ----------
+def page_purchases():
+    need("purchase_orders", "purchase_order_items", "purchases", "ingredients", "suppliers", "stock_movements")
+    title("Purchases")
+    sec = sections("pur_sec", ["New purchase", "History", "Suppliers", "Reports"])
+    {"New purchase": new_purchase, "History": purchase_history, "Suppliers": suppliers_sec, "Reports": purchase_reports}[sec]()
+
+
+def supplier_fields(r, key):
+    c = st.columns(3)
+    d = {"name": c[0].text_input("Name", r.get("name", ""), key=f"{key}_n"), "contact_person": c[1].text_input("Contact", r.get("contact_person", ""), key=f"{key}_c"),
+         "status": c[2].selectbox("Status", ["Active", "Inactive"], index=int(r.get("status") == "Inactive"), key=f"{key}_s"),
+         "email": c[0].text_input("Email", r.get("email", ""), key=f"{key}_e"), "phone": c[1].text_input("Phone", r.get("phone", ""), key=f"{key}_p"), "website": c[2].text_input("Website", r.get("website", ""), key=f"{key}_w"),
+         "address": c[0].text_input("Address", r.get("address", ""), key=f"{key}_a"), "city": c[1].text_input("City", r.get("city", ""), key=f"{key}_ci"), "country": c[2].text_input("Country", r.get("country", ""), key=f"{key}_co")}
+    d["notes"] = st.text_area("Notes", r.get("notes", ""), key=f"{key}_no", height=70)
+    return d
+
+
+def save_named(table_, pk, d, cascade=()):
+    """Salva um cadastro simples (fornecedor, cliente, depósito) e propaga a troca de nome."""
+    d = {**d, "name": d["name"].strip()}
+    if not d["name"]:
+        raise UserError("Fill in the name.")
+    df = T(table_)
+    if ((df["name"].map(norm) == norm(d["name"])) & (df[PK[table_]] != (pk or ""))).any():
+        raise UserError(f"{d['name']} already exists.")
+    with tx() as t:
+        if pk:
+            t.rename(df.set_index(PK[table_]).loc[pk, "name"], d["name"], *cascade)
+            t.update(table_, pk, d)
+            return pk
+        return t.insert(table_, d)
+
+
+SUP_CASCADE = ("ingredients.supplier_name", "ingredients.supplier", "purchase_orders.supplier")
+
+
+@st.fragment
+def new_purchase():
+    if locked("record a purchase"):
+        return
+    sup = T("suppliers")
+    names = [n for n, s in zip(sup["name"], sup["status"]) if s.lower() != "inactive" and n]
+    n_ = st.session_state.get("po_n", 0)
+    c = st.columns([2, 1.2, 1.2, 1.2])
+    s = pick_in(c[0], "Supplier", names, "po_sup", index=None, placeholder="Choose") if names else None
+    kind = c[1].selectbox("Type", TX_TYPES, key=f"po_kind_{n_}", help="Purchase adds to stock. Return, Sample, Adjustment and Other take from stock.")
+    no = c[2].text_input("Order number", key=f"po_no_{n_}")
+    d = c[3].date_input("Date", today(), key=f"po_d_{n_}")
+    with st.popover("New supplier", icon=":material/add:"):
+        nm = st.text_input("Supplier name", key=f"po_ns_{len(sup)}")
+        if st.button("Add supplier", type="primary"):
+            act(lambda: save_named("suppliers", None, {"name": nm, "status": "Active"}), lambda _: f"{nm} added.", lambda _: st.session_state.update(_po_sup=nm.strip()))
+    if not s:
+        st.caption("Choose a supplier to see its ingredients.")
+        return
+    i_sup = dict(zip(sup["name"], sup["id_supplier"])).get(s)
+    everything = st.toggle("Show ingredients from all suppliers", key="po_all")
+    ing = Ing(None if everything else lambda r: r["supplier_id"] == i_sup or norm(r["supplier_name"]) == norm(s))
+    if not ing.opts:
+        st.info(f"No ingredient is linked to {s}. Turn on the option above, or set the supplier in Ingredients.")
+        return
+    last = purchases_flat()
+    last = last[last["transaction_type"] == "Purchase"].sort_values("date").drop_duplicates("ingredient", keep="last").set_index("ingredient")["unit_price"] if len(last) and "unit_price" in last else pd.Series(dtype=float)
+    key = f"po_{i_sup}_{n_}"
+    ls = lines(key, ing.opts, ing.label, ing.unit, price=lambda i: num(last.get(ing.by[i]["name"])), hint=lambda i, q: (f"{fmt(ing.by[i]['stock'])} {ing.unit(i)} in stock.", False), price_label=f"Price per unit, {CUR}")
+    st.caption("The price starts as the last one you paid.")
+    fr, by = 0.0, "Quantity"
+    if kind == "Purchase":
+        c = st.columns([1, 2, 2], vertical_alignment="bottom")
+        fr = c[0].number_input(f"Freight, {CUR}", min_value=0.0, step=10.0, key=f"po_f_{n_}")
+        if fr:
+            by = c[1].radio("Split freight by", ["Quantity", "Value"], horizontal=True, key=f"po_by_{n_}")
+            if by == "Quantity" and len({x["unit"] for x in ls}) > 1:
+                st.warning("These items use different units, so 1 g pays the same freight as 1 kg. Splitting by value is fairer here.")
+    notes = st.text_input("Notes", key=f"po_nt_{n_}")
+    pl = purchase_lines(ls, fr, by)
+    if pl:
+        table(pd.DataFrame([{"i": ing.label(x["item"]), "q": x["qty"], "u": x["unit"], "p": x["price"], "f": x["freight"], "e": x["eff"], "t": x["total"]} for x in pl]),
+              {"i": ("Ingredient", "t"), "q": ("Qty", "n2"), "u": ("Unit", "t"), "p": ("Price", "n2"), "f": ("Freight per unit", "n3"), "e": ("Real cost per unit", "n3"), "t": (f"Total, {CUR}", "n2")})
+        st.write(f"Order total **{money(sum(x['total'] for x in pl), 2)}**, freight included.")
+    if st.button({"Purchase": "Record purchase", "Return": "Record return"}.get(kind, "Record"), type="primary", key="po_go"):
+        def save():
+            if not pl:
+                raise UserError("Add at least one item with a quantity.")
+            po = T("purchase_orders")
+            if no.strip() and ((po["order_number"] == no.strip()) & (po["supplier"] == s) & (po["transaction_type"] == kind)).any():
+                raise UserError(f"Order {no.strip()} from {s} is already recorded. Check History.")
+            return save_purchase(kind, s, no.strip(), d, fr, notes, ing.rows(pl))
+        act(save, lambda i: f"{kind} {no or '#' + i} recorded and stock updated.", lambda _: (clear_lines(key), st.session_state.update(po_n=n_ + 1)))
+
+
+def purchase_history():
+    df = purchases_flat()
+    if df.empty:
+        st.info("Recorded purchases appear here.")
+        return
+    c = st.columns([1.2, 1.2, 1.4, 1.2])
+    d0, d1 = period(c[0], "ph_p")
+    k = pick_in(c[1], "Type", ["All", *sorted(x for x in df["transaction_type"].dropna().unique() if x)], "ph_k")
+    s = pick_in(c[2], "Supplier", ["All", *sorted(x for x in df["supplier"].dropna().unique() if x)], "ph_s")
+    i = pick_in(c[3], "Ingredient", ["All", *sorted(x for x in df["ingredient"].dropna().unique() if x)], "ph_i")
+    v = between(df, "date", d0, d1)
+    for col, x in (("transaction_type", k), ("supplier", s), ("ingredient", i)):
+        if x != "All":
+            v = v[v[col] == x]
+    if v.empty:
+        st.caption("No purchase matches these filters.")
+        return
+    c = st.columns(3)
+    c[0].metric("Orders", v["id_purchase_order"].nunique())
+    c[1].metric("Net spend", money(v["spend"].sum()), help="Purchases minus returns, freight included")
+    c[2].metric("Lines", len(v))
+    g = v.groupby("id_purchase_order", as_index=False).agg(date=("date", "first"), supplier=("supplier", "first"), order_number=("order_number", "first"), kind=("transaction_type", "first"), n=("ingredient", "count"), freight=("freight_total", "first"), spend=("spend", "sum")).sort_values("date", ascending=False)
+    table(g, {"date": ("Date", "date"), "supplier": ("Supplier", "t"), "order_number": ("Order", "t"), "kind": ("Type", "t"), "n": ("Items", "n0"), "freight": (f"Freight, {CUR}", "n0"), "spend": (f"Total, {CUR}", "n2")})
+    csv_button(v[["date", "transaction_type", "supplier", "order_number", "ingredient", "quantity", "unit", "unit_price", "freight_per_unit", "effective_unit_cost", "spend", "notes"]], "purchases.csv", "ph_csv")
+    by = {r["id_purchase_order"]: r for r in g.to_dict("records") if r["id_purchase_order"]}
+    if not by:
+        return
+    h("Order details")
+    o = pick("Order", by, "ph_o", lambda x: f"{day(by[x]['date'])}, {by[x]['supplier']}, {by[x]['order_number'] or '#' + x}, {by[x]['kind'].lower()}")
+    it = df[df["id_purchase_order"] == o]
+    table(it, {"ingredient": ("Ingredient", "t"), "quantity": ("Qty", "n2"), "unit": ("Unit", "t"), "unit_price": ("Price", "n2"), "freight_per_unit": ("Freight per unit", "n3"), "effective_unit_cost": ("Real cost per unit", "n3"), "spend": (f"Total, {CUR}", "n2")})
+    if txt(it.iloc[0]["notes"]):
+        st.caption(it.iloc[0]["notes"])
+    if can_write() and by[o]["kind"] == "Purchase":
+        purchase_correction(o, it)
+
+
+@st.fragment
+def purchase_correction(o, it):
+    """Devolução, anulação ou ajuste. O pedido original nunca é apagado."""
+    df = purchases_flat()
+    back = df[(df["corrects_id"] == o) & (df["transaction_type"] == "Return")].groupby("ingredient")["quantity"].sum()
+    ing, left = Ing(), {}
+    for r in it.to_dict("records"):
+        i = ing.key(r["ingredient"])
+        x = left.setdefault(i, {"q": 0.0, "price": num(r["unit_price"]), "eff": 0.0, "v": 0.0})
+        x["q"] += num(r["quantity"])
+        x["v"] += num(r["quantity"]) * num(r["effective_unit_cost"])
+    for i, x in left.items():
+        x["eff"] = x["v"] / x["q"] if x["q"] else 0
+        x["q"] -= num(back.get(ing.by[i]["name"])) if i in ing.by else 0
+    with st.expander("Correct this order"):
+        if not any(x["q"] > 1e-9 for x in left.values()):
+            st.write("Everything in this order was already returned.")
+            return
+        mode = st.radio("What happened?", ["Return", "Void", "Adjustment"], captions=["Some items went back to the supplier", "The whole order was a mistake. Reverses stock, cost and freight", "The quantity received was different. Changes stock only, not the cost"], key=f"cm_{o}")
+        c = st.columns([1, 1.2, 2])
+        d = c[0].date_input("Date", today(), key=f"cd_{o}")
+        ref0 = it.iloc[0]["order_number"] or o
+        no = c[1].text_input("Reference", f"{ {'Return': 'RETURN', 'Void': 'VOID', 'Adjustment': 'ADJ'}[mode] }-{ref0}", key=f"cr_{o}_{mode}")
+        notes = c[2].text_input("Notes", key=f"cn_{o}")
+        key = f"corr_{o}_{mode}"
+        if mode == "Void":
+            ls = [{"item": i, "qty": x["q"], "price": x["price"]} for i, x in left.items() if x["q"] > 1e-9]
+            st.write("Takes out of stock: " + "; ".join(f"{fmt(x['qty'])} {ing.unit(x['item'])} {ing.label(x['item'])}" for x in ls) + ".")
         else:
-            st.success("✅ No critical alerts for today!")
-        
-        # ESTOQUE CRÍTICO
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📦 Critical Stock")
-        
-        ingredients_df = data.get("ingredients", pd.DataFrame())
-        if not ingredients_df.empty:
-            if "low_stock_threshold" in ingredients_df.columns:
-                critical_stock = ingredients_df[ingredients_df["stock"] < ingredients_df["low_stock_threshold"]]
-            else:
-                critical_stock = ingredients_df.nsmallest(5, "stock")
-            
-            if len(critical_stock) > 0:
-                for _, item in critical_stock.head(3).iterrows():
-                    stock_percentage = (item["stock"] / item["low_stock_threshold"] * 100) if "low_stock_threshold" in item else None
-                    
-                    col_s1, col_s2 = st.columns([3, 1])
-                    with col_s1:
-                        st.write(f"**{item['name']}**")
-                        if stock_percentage:
-                            st.progress(stock_percentage / 100)
-                    with col_s2:
-                        st.write(f"{item['stock']} {item['unit']}")
-                    st.markdown("---")
-                
-                if len(critical_stock) > 3:
-                    st.info(f"... and {len(critical_stock) - 3} more items")
-            else:
-                st.success("✅ All items have sufficient stock")
-        else:
-            st.info("No ingredient data available")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    # PRODUÇÃO ATIVA
-    st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-    st.subheader("🏭 Active Production")
-    
-    orders_df = data.get("production_orders", pd.DataFrame())
-    if not orders_df.empty:
-        active_orders = orders_df[orders_df["status"].isin(["Fermenting", "Conditioning", "Packaging", "Brewing"])]
-        
-        if len(active_orders) > 0:
-            cols = st.columns(min(len(active_orders), 4))
-            
-            for idx, (_, order) in enumerate(active_orders.iterrows()):
-                with cols[idx % len(cols)]:
-                    recipe_name = order.get('recipe_name', f"Order #{order['id_order']}")
-                    
-                    # Calcular progresso
-                    progress = {
-                        "Brewing": 0.25,
-                        "Fermenting": 0.5,
-                        "Conditioning": 0.75,
-                        "Packaging": 0.9
-                    }.get(order["status"], 0.1)
-                    
-                    st.metric(f"Order #{order['id_order']}", recipe_name)
-                    st.write(f"**Volume:** {order['volume']}L")
-                    st.write(f"**Status:** {order['status']}")
-                    st.progress(progress)
-                    
-                    if "start_date" in order and pd.notna(order["start_date"]):
-                        days_ago = (datetime.now() - pd.to_datetime(order["start_date"])).days
-                        st.caption(f"Started {days_ago} days ago")
-        else:
-            st.info("No active production orders")
+            way = st.radio("The stock should", ["go down", "go up"], horizontal=True, key=f"cw_{o}") if mode == "Adjustment" else "go down"
+            ls = lines(key, [i for i in left if i in ing.by], ing.label, ing.unit, hint=lambda i, q: (f"Up to {fmt(left[i]['q'])} can go back.", q > left[i]["q"] + 1e-9) if mode == "Return" else ("", False))
+        if st.button(f"Record {mode.lower()}", type="primary", key=f"cg_{o}_{mode}"):
+            def save():
+                if not ls:
+                    raise UserError("Add at least one item with a quantity.")
+                tot = {}
+                for x in ls:
+                    tot[x["item"]] = tot.get(x["item"], 0) + x["qty"]
+                if mode == "Return" and any(q > left[i]["q"] + 1e-9 for i, q in tot.items()):
+                    raise UserError("You can't return more than was bought.")
+                up = mode == "Adjustment" and way == "go up"
+                out = [{**x, "qty": -x["qty"] if up else x["qty"], "freight": 0, "eff": left[x["item"]]["eff"], "price": left[x["item"]]["price"], "total": x["qty"] * (left[x["item"]]["eff"] if mode == "Void" else left[x["item"]]["price"])} for x in ls]
+                return save_purchase("Adjustment" if mode == "Adjustment" else "Return", it.iloc[0]["supplier"], no, d, 0, notes or f"{mode} of order {ref0} (ID {o})", ing.rows(out), corrects=o)
+            act(save, f"{mode} recorded and stock updated.", lambda _: clear_lines(key))
+
+
+def suppliers_sec():
+    df = T("suppliers")
+    q = st.text_input("Search", placeholder="Name, contact or email", key="sup_q")
+    v = df[(df["name"] + " " + df["contact_person"] + " " + df["email"]).str.contains(q, case=False, regex=False)] if q else df
+    table(v.sort_values("name"), {"name": ("Supplier", "t"), "contact_person": ("Contact", "t"), "email": ("Email", "t"), "phone": ("Phone", "t"), "city": ("City", "t"), "country": ("Country", "t"), "status": ("Status", "t"), "notes": ("Notes", "t")}, empty="No suppliers yet.")
+    record_editor("suppliers", v, "supplier", supplier_fields, SUP_CASCADE,
+                  lambda r: (T("purchase_orders")["supplier"] == r["name"]).any() or (T("ingredients")["supplier_id"] == r["id_supplier"]).any(), "It has purchases or ingredients. Set it to Inactive instead")
+
+
+def record_editor(tb, df, noun, fields, cascade, used, why):
+    """Adicionar, editar e excluir um cadastro simples."""
+    if locked(f"edit {noun}s"):
+        return
+    by = {r[PK[tb]]: r for r in df.sort_values("name").to_dict("records")}
+    i = pick(f"Add or edit a {noun}", [None, *by], f"ed_{tb}", lambda x: f"New {noun}" if x is None else by[x]["name"])
+    r, n = by.get(i, {}), st.session_state.get(f"n_{tb}", 0)
+    with st.form(f"f_{tb}_{i}_{n}"):
+        d = fields(r, f"{tb}_{i}_{n}")
+        go_ = st.form_submit_button(f"Save {noun}", type="primary")
+    if go_:
+        act(lambda: save_named(tb, i, d, cascade), f"{d['name']} saved.", lambda _: st.session_state.update({f"n_{tb}": n + 1}))
+    if i:
+        u = used(r)
+        if confirm(f"Delete {noun}", f"Delete {r['name']}?", f"del_{tb}_{i}", "Delete", icon=":material/delete:", disabled=bool(u), help=why if u else None):
+            def rm():
+                with tx() as t:
+                    t.delete(tb, i)
+            act(rm, f"{r['name']} deleted.")
+
+
+def purchase_reports():
+    df = purchases_flat()
+    df = df[df["date"].notna()]
+    if df.empty:
+        st.info("Record purchases to see spending and prices.")
+        return
+    c = st.columns([1.2, 2])
+    kind = c[0].selectbox("Report", ["Spending", "Price history", "What to buy"], key="pr_k")
+    if kind == "Spending":
+        d0, d1 = period(c[1], "pr_p")
+        v = between(df, "date", d0, d1)
+        h(f"Net spend by month, {CUR}")
+        month_bars(v, "date", {"spend": "Spend"}, "pr_m", CUR)
+        a, b = st.columns(2, gap="large")
+        with a:
+            h(f"Suppliers, {CUR}")
+            g = v.groupby("supplier")["spend"].sum().nlargest(10)
+            hbar(g.index, g, "pr_s", CUR)
+        with b:
+            h(f"Ingredients, {CUR}")
+            g = v.groupby("ingredient")["spend"].sum().nlargest(10)
+            hbar(g.index, g, "pr_i", CUR)
+    elif kind == "Price history":
+        p = df[(df["transaction_type"] == "Purchase") & (df["effective_unit_cost"] > 0)]
+        top = p.groupby("ingredient")["spend"].sum().sort_values(ascending=False).index.tolist()
+        i = pick_in(c[1], "Ingredient", top, "pr_ing")
+        s = p[p["ingredient"] == i].sort_values("date")
+        u = s["unit"].iloc[-1] or "unit"
+        ch = (s["effective_unit_cost"].iloc[-1] / s["effective_unit_cost"].iloc[0] - 1) * 100
+        st.write(f"Last paid **{money(s['effective_unit_cost'].iloc[-1], 2)}** per {u}" + (f", {abs(ch):.0f} % {'more' if ch > 0 else 'less'} than the first purchase." if len(s) > 1 else "."))
+        fig = go.Figure(go.Scatter(x=s["date"], y=s["effective_unit_cost"], mode="lines+markers", line=dict(width=2, color=SERIES[0]), marker_size=9, customdata=s[["supplier", "quantity"]], hovertemplate="%{x|%Y-%m-%d}<br>%{y:.2f} " + CUR + "<br>%{customdata[0]}, %{customdata[1]} " + u + "<extra></extra>"))
+        fig.update_yaxes(title=f"{CUR} per {u}, freight included", rangemode="tozero")
+        chart(fig, "pr_t", 320)
     else:
-        st.info("No production orders")
-    
-    st.markdown("</div>", unsafe_allow_html=True)
+        use = T("stock_movements")
+        use = use[(use["movement_date"] >= pd.Timestamp(today() - timedelta(days=90))) & use["reason"].isin(["Brew", "Dry Hop", "Add Adjunct", "Kegging"]) | (use["reason"].str.startswith("Undo") & (use["movement_date"] >= pd.Timestamp(today() - timedelta(days=90))))]
+        rate = (-use.groupby(use["ingredient_name"].map(norm))["delta_qty"].sum()).clip(lower=0) / 90
+        v = ingredients()
+        v = v[v["status"].str.lower() != "inactive"]
+        v = v.assign(rate=lookup(v["name"].map(norm), rate))
+        v["days"] = (v["stock"].clip(lower=0) / v["rate"].where(v["rate"] > 0)).clip(upper=999)
+        v["month"] = v["rate"] * 30
+        v["order"] = (v[["month", "low_stock_threshold"]].max(axis=1) + v["low_stock_threshold"] - v["stock"]).clip(lower=0)
+        v["cost_"] = v["order"] * v["cost"]
+        v = v[v["low"] | (v["days"] < 30)].sort_values("days", na_position="last")
+        st.write("Ingredients below the minimum, or that run out within 30 days at the pace of the last 90 days. The suggestion covers one month of use plus the minimum.")
+        spec = {"name": ("Ingredient", "t"), "supplier_name": ("Supplier", "t"), "stock": ("Stock", "n1"), "low_stock_threshold": ("Minimum", "n1"), "unit": ("Unit", "t"), "month": ("Use per month", "n1"), "days": ("Days left", "n0"), "order": ("Buy", "n1"), "cost_": (f"Estimate, {CUR}", "n0")}
+        table(v, spec, empty="Nothing to buy. Stock covers the next 30 days.")
+        if len(v):
+            st.write(f"Estimated total **{money(v['cost_'].sum())}**.")
+            csv_button(v[list(spec)], "to_buy.csv", "pr_b")
 
 
+# ---------- Produtos ----------
+def page_products():
+    need("composite_products", "composite_product_items", "composite_inventory", "recipes", "ingredients", "deposits")
+    title("Products")
+    sec = sections("pro_sec", ["Stock", "Products", "Move stock", "Import stock"])
+    {"Stock": fg_view, "Products": products_sec, "Move stock": fg_move, "Import stock": fg_import}[sec]()
 
-# -----------------------------
-# Analytics Hub (cross-module reports)
-# -----------------------------
-elif page == "Analytics":
-    st.title("📈 Analytics Hub")
 
-    data = get_all_data()
+def price_of(r):
+    return num(r.get("manual_unit_price"))
 
-    # Pull tables (best-effort)
-    ingredients_df = data.get('ingredients', pd.DataFrame())
-    movements_df = data.get('stock_movements', pd.DataFrame())
 
-    po_df = data.get('purchase_orders', pd.DataFrame())
-    poi_df = data.get('purchase_order_items', pd.DataFrame())
-    legacy_purchases_df = data.get('purchases', pd.DataFrame())
+def fg_view():
+    g = on_hand()
+    g = g[g["units"].abs() > 1e-9]
+    if g.empty:
+        st.info("No packaged beer in stock. Keg a batch in Production, or add opening stock in Move stock.")
+        return
+    g = g.assign(v=g["units"] * g["cost"].fillna(0), p=g["units"] * g["manual_unit_price"].fillna(0))
+    c = st.columns(3)
+    c[0].metric("Units", fmt(g["units"].sum()))
+    c[1].metric("Value at cost", money(g["v"].sum()))
+    c[2].metric("Value at list price", money(g["p"].sum()))
+    pv = g.pivot_table(index=["composite_id", "name"], columns="warehouse", values="units", aggfunc="sum", fill_value=0)
+    cols = list(pv.columns)
+    pv["Total"] = pv.sum(axis=1)
+    extra = g.drop_duplicates("composite_id").set_index("composite_id")
+    pv = pv.reset_index()
+    pv["cost"], pv["price"] = pv["composite_id"].map(extra["cost"]), pv["composite_id"].map(extra["manual_unit_price"])
+    pv.columns = [str(c) for c in pv.columns]
+    table(pv.sort_values("Total", ascending=False), {"name": ("Product", "t"), **{str(c): (str(c), "n0") for c in cols}, "Total": ("Total", "n0"), "cost": (f"Cost per unit, {CUR}", "n2"), "price": (f"List price, {CUR}", "n2")})
+    if (g["units"] < 0).any():
+        st.warning("Some products have negative stock. Correct them in Move stock: " + ", ".join(f"{r['name']} in {r['warehouse']}" for r in g[g["units"] < 0].to_dict("records")))
+    with st.expander("Movements"):
+        table(T("composite_inventory").iloc[::-1], {"movement_date": ("Date", "date"), "composite_name": ("Product", "t"), "warehouse": ("Warehouse", "t"), "quantity_units": ("Units", "n0"), "reason": ("Reason", "t"), "notes": ("Notes", "t")})
 
-    batches_df = data.get('production_batches', pd.DataFrame())
-    events_df = data.get('production_events', pd.DataFrame())
-    cons_df = data.get('production_consumptions', pd.DataFrame())
-    keg_df = data.get('production_keg_runs', pd.DataFrame())
 
-    orders_df = data.get('sales_orders', pd.DataFrame())
-    order_items_df = data.get('sales_order_items', pd.DataFrame())
-    products_df = data.get('composite_products', pd.DataFrame())
-    inv_df = data.get('composite_inventory', pd.DataFrame())
+def products_sec():
+    df = T("composite_products")
+    by = {r["id_composite"]: r for r in df.sort_values("name").to_dict("records")}
+    if by:
+        bom = {i: product_bom(i) for i in by}
+        v = df.assign(l=[bom[i][0] for i in df["id_composite"]], c=[", ".join(f"{fmt(q)} {n}" for n, q, _, _ in bom[i][1]) for i in df["id_composite"]])
+        table(v.sort_values("name"), {"name": ("Product", "t"), "recipe_name": ("Beer", "t"), "l": ("Beer, L", "n1"), "c": ("Packaging", "t"), "manual_unit_price": ("List price", "n2"), "kegging_unit_cost": ("Last cost", "n2"), "price_currency": ("Currency", "t"), "status": ("Status", "t")})
+    else:
+        st.info("A product is what you sell: a beer in a package, such as a 20 L KeyKeg.")
+    if locked("edit products"):
+        return
+    i = pick("Add or edit a product", [None, *by], "pro_sel", lambda x: "New product" if x is None else by[x]["name"])
+    product_form(i, by.get(i, {}))
 
-    def _safe_float(x, default=0.0):
-        try:
-            if x is None or (isinstance(x, float) and pd.isna(x)):
-                return float(default)
-            return float(x)
-        except Exception:
-            return float(default)
 
-    def _safe_dt(s):
-        try:
-            return pd.to_datetime(s, errors='coerce')
-        except Exception:
-            return pd.to_datetime(pd.Series([None]))
+@st.fragment
+def product_form(i, r):
+    rec = T("recipes")
+    rn = dict(zip(rec["id_recipe"], rec["name"]))
+    if not rn:
+        st.info("Create a recipe first.")
+        return
+    k = f"pf_{i}_{st.session_state.get('pro_n', 0)}"
+    cur = r.get("recipe_id") if r.get("recipe_id") in rn else next((x for x, n in rn.items() if n == r.get("recipe_name")), None)
+    liters, comps = product_bom(i) if i else (20.0, [])
+    c = st.columns([1.4, 2, 1, 1])
+    rid = c[0].selectbox("Beer", list(rn), format_func=rn.get, index=list(rn).index(cur) if cur else None, placeholder="Choose", key=f"{k}_r")
+    name = c[1].text_input("Product name", r.get("name", ""), placeholder="Barke Pils, 20 L KeyKeg", key=f"{k}_n")
+    lit = c[2].number_input("Beer per unit, L", min_value=0.0, value=float(liters), step=1.0, key=f"{k}_l")
+    unit = c[3].text_input("Unit", r.get("output_unit") or "keg", key=f"{k}_u")
+    c = st.columns([1, 1, 1, 2.4])
+    price = c[0].number_input("List price", min_value=0.0, value=num(r.get("manual_unit_price")), step=10.0, key=f"{k}_p")
+    ccy = c[1].text_input("Currency", r.get("price_currency") or CUR, key=f"{k}_c")
+    stt = c[2].selectbox("Status", ["Active", "Inactive"], index=int(r.get("status") == "Inactive"), key=f"{k}_s")
+    notes = c[3].text_input("Notes", r.get("notes", ""), key=f"{k}_o")
+    h("Packaging for one unit")
+    ing = Ing()
+    ing.opts.sort(key=lambda x: (ing.by[x]["category"].lower() != "packaging", ing.label(x).lower()))
+    kinds = {ing.key(n): t_ for n, _, _, t_ in comps}
+    init = []
+    for n, q, u, _ in comps:
+        x = ing.key(n)
+        cv = convert(q, u, ing.unit(x)) if x in ing.by else None
+        init.append({"item": x, "qty": q if cv is None else cv, "unit": u})
+    ls = lines(k, ing.opts, ing.label, ing.unit, init or None, what="Item")
+    st.caption(f"Packaging {money(sum(x['qty'] * ing.cost(x['item']) for x in ls), 2)} per {unit or 'unit'}.")
+    if st.button("Save product", type="primary", key=f"{k}_go"):
+        rows = [{"component_type": kinds.get(x["item"]) or ("Packaging" if x["item"] in ing.by and ing.by[x["item"]]["category"].lower() == "packaging" else "Ingredient"),
+                 "component_name": ing.by[x["item"]]["name"] if x["item"] in ing.by else x["item"][1:], "quantity": x["qty"], "unit": x["unit"]} for x in ls]
+        d = {"name": name, "recipe_id": rid, "recipe_name": rn.get(rid, ""), "output_unit": unit or "unit", "manual_unit_price": price or None, "price_currency": ccy.strip() or CUR, "status": stt, "notes": notes}
+        act(lambda: save_product(i, d, lit, rows), f"{name} saved.", lambda _: (clear_lines(k), st.session_state.update(pro_n=st.session_state.get("pro_n", 0) + 1)))
 
-    def _month_str(dts: pd.Series) -> pd.Series:
-        d = pd.to_datetime(dts, errors='coerce')
-        return d.dt.to_period('M').astype(str)
 
-    # -----------------------------
-    # Normalize purchases (preferred model: purchase_orders + purchase_order_items)
-    # -----------------------------
-    purchases_df = pd.DataFrame()
-    if po_df is not None and not po_df.empty and poi_df is not None and not poi_df.empty:
-        try:
-            merged = poi_df.merge(
-                po_df,
-                left_on='purchase_order_id',
-                right_on='id_purchase_order',
-                how='left',
-                suffixes=('_item','')
-            )
-            purchases_df = pd.DataFrame({
-                'date': merged.get('date'),
-                'transaction_type': merged.get('transaction_type'),
-                'supplier': merged.get('supplier'),
-                'order_number': merged.get('order_number'),
-                'ingredient': merged.get('ingredient'),
-                'quantity': merged.get('quantity'),
-                'unit': merged.get('unit'),
-                'unit_cost': merged.get('effective_unit_cost'),
-                'total_cost': merged.get('total_cost'),
-                'notes': merged.get('notes'),
-            })
-        except Exception:
-            purchases_df = pd.DataFrame()
-    if purchases_df is None or purchases_df.empty:
-        # Legacy fallback
-        if legacy_purchases_df is not None and not legacy_purchases_df.empty:
-            # best-effort mapping
-            dcol = _col(legacy_purchases_df, 'purchase_date', 'date', 'created_date')
-            ingcol = _col(legacy_purchases_df, 'ingredient_name', 'ingredient')
-            supcol = _col(legacy_purchases_df, 'supplier_name', 'supplier')
-            qtycol = _col(legacy_purchases_df, 'quantity')
-            ucol = _col(legacy_purchases_df, 'unit')
-            tcol = _col(legacy_purchases_df, 'total_cost')
-            purchases_df = pd.DataFrame({
-                'date': legacy_purchases_df.get(dcol),
-                'transaction_type': 'Purchase',
-                'supplier': legacy_purchases_df.get(supcol),
-                'order_number': None,
-                'ingredient': legacy_purchases_df.get(ingcol),
-                'quantity': legacy_purchases_df.get(qtycol),
-                'unit': legacy_purchases_df.get(ucol),
-                'unit_cost': None,
-                'total_cost': legacy_purchases_df.get(tcol),
-                'notes': legacy_purchases_df.get('notes') if 'notes' in legacy_purchases_df.columns else None,
-            })
-
-    # -----------------------------
-    # Global filters
-    # -----------------------------
-    with st.expander("Filters", expanded=False):
-        c1, c2, c3, c4 = st.columns([1,1,1,1])
-
-        # Date bounds from whatever has dates
-        # Normalize everything to UTC-aware timestamps to avoid mixing
-        # tz-aware and tz-naive values (which can crash min/max).
-        all_dates = []
-        for df, colnames in [
-            (purchases_df, ['date']),
-            (movements_df, ['movement_date','date','created_date']),
-            (orders_df, ['order_date','delivery_date','confirmed_date','fulfilled_date','created_date']),
-            (batches_df, ['planned_date','finished_date','created_date']),
-            (events_df, ['event_date','created_date']),
-        ]:
-            if df is None or df.empty:
-                continue
-            for c in colnames:
-                if c in df.columns:
-                    # Force UTC so all series share the same tz awareness.
-                    s = pd.to_datetime(df[c], errors='coerce', utc=True).dropna()
-                    if len(s):
-                        all_dates.append(s)
-                        break
-
-        if all_dates:
-            _dates = pd.concat(all_dates)
-            # _dates is tz-aware (UTC). min/max are safe; .date() yields a python date.
-            mind = _dates.min().date()
-            maxd = _dates.max().date()
-        else:
-            mind = date.today() - timedelta(days=90)
-            maxd = date.today()
-
-        with c1:
-            start = st.date_input('From', value=mind, min_value=mind, max_value=maxd, key='an_from')
-        with c2:
-            end = st.date_input('To', value=maxd, min_value=mind, max_value=maxd, key='an_to')
-        if start > end:
-            start, end = end, start
-
-        with c3:
-            gran = st.selectbox('Granularity', ['Day','Week','Month'], index=2, key='an_gran')
-
-        with c4:
-            currency = 'NOK'
-            try:
-                if orders_df is not None and not orders_df.empty and 'currency' in orders_df.columns:
-                    cur = orders_df['currency'].dropna().astype(str)
-                    currency = cur.iloc[0] if len(cur) else 'NOK'
-            except Exception:
-                currency = 'NOK'
-            st.caption(f"Currency: {currency}")
-
-    def _apply_date_range(df: pd.DataFrame, col: str) -> pd.DataFrame:
-        if df is None or df.empty or col not in df.columns:
-            return df
-        v = df.copy()
-        v[col] = pd.to_datetime(v[col], errors='coerce')
-        return v[(v[col] >= pd.to_datetime(start)) & (v[col] <= pd.to_datetime(end))]
-
-    tabs = st.tabs([
-        '✨ Overview',
-        '🏭 Production',
-        '📦 Inventory',
-        '🛒 Purchases',
-        '🚚 Orders & Deliveries',
-        '🧱 Report Builder'
-    ])
-
-    # -----------------------------
-    # 1) OVERVIEW
-    # -----------------------------
-    with tabs[0]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-
-        # KPIs
-        c1, c2, c3, c4, c5 = st.columns(5)
-
-        # Ingredient stock value
-        stock_value = 0.0
-        low_stock_count = 0
-        if ingredients_df is not None and not ingredients_df.empty:
-            try:
-                if 'effective_unit_cost' not in ingredients_df.columns:
-                    ingredients_df = ingredients_df.copy()
-                    try:
-                        ingredients_df['effective_unit_cost'] = ingredients_df.apply(_ingredient_effective_unit_cost, axis=1)
-                    except Exception:
-                        ingredients_df['effective_unit_cost'] = pd.to_numeric(ingredients_df.get('unit_cost', 0), errors='coerce').fillna(0)
-
-                stc = pd.to_numeric(ingredients_df.get('stock', 0), errors='coerce').fillna(0)
-                cost = pd.to_numeric(ingredients_df.get('effective_unit_cost', 0), errors='coerce').fillna(0)
-                stock_value = float((stc * cost).sum() or 0)
-
-                if 'low_stock_threshold' in ingredients_df.columns:
-                    low_stock_count = int((stc < pd.to_numeric(ingredients_df['low_stock_threshold'], errors='coerce').fillna(0)).sum())
-            except Exception:
-                pass
-
-        # Finished goods on hand
-        finished_units = 0.0
-        if inv_df is not None and not inv_df.empty:
-            qcol = _col(inv_df, 'quantity_units')
-            if qcol:
-                try:
-                    finished_units = float(pd.to_numeric(inv_df[qcol], errors='coerce').fillna(0).sum() or 0)
-                except Exception:
-                    finished_units = 0.0
-
-        # Purchases in range
-        spend = 0.0
-        if purchases_df is not None and not purchases_df.empty and 'date' in purchases_df.columns:
-            pview = _apply_date_range(purchases_df, 'date')
-            try:
-                spend = float(pd.to_numeric(pview.get('total_cost', 0), errors='coerce').fillna(0).sum() or 0)
-            except Exception:
-                spend = 0.0
-
-        # Revenue in range
-        revenue = 0.0
-        if orders_df is not None and not orders_df.empty and 'order_date' in orders_df.columns:
-            oview = _apply_date_range(orders_df, 'order_date')
-            try:
-                # keep real orders
-                if 'status' in oview.columns:
-                    oview = oview[~oview['status'].astype(str).str.lower().isin(['draft','cancelled','canceled'])]
-                revenue = float(pd.to_numeric(oview.get('total', 0), errors='coerce').fillna(0).sum() or 0)
-            except Exception:
-                revenue = 0.0
-
-        # WIP volume
-        wip_l = 0.0
-        if batches_df is not None and not batches_df.empty:
-            try:
-                status_col = _col(batches_df, 'status')
-                vol_col = _col(batches_df, 'volume_remaining_l', 'planned_volume_l', 'brewed_volume_l')
-                if status_col and vol_col:
-                    tmp = batches_df.copy()
-                    tmp[status_col] = tmp[status_col].astype(str)
-                    tmp[vol_col] = pd.to_numeric(tmp[vol_col], errors='coerce').fillna(0)
-                    wip = tmp[tmp[status_col].str.lower().isin(['planned','in progress','brewing','fermenting','conditioning','packaging'])]
-                    wip_l = float(wip[vol_col].sum() or 0)
-            except Exception:
-                wip_l = 0.0
-
-        with c1:
-            st.metric('Ingredient stock value', f"{stock_value:,.0f} {currency}")
-        with c2:
-            st.metric('Low-stock items', f"{low_stock_count}")
-        with c3:
-            st.metric('Finished goods (units)', f"{finished_units:,.0f}")
-        with c4:
-            st.metric('Purchases (range)', f"{spend:,.0f} {currency}")
-        with c5:
-            st.metric('Sales (range)', f"{revenue:,.0f} {currency}")
-
-        st.markdown('---')
-
-        # Trendboard (Purchases vs Sales vs Production)
-        left, right = st.columns(2)
-
-        with left:
-            st.subheader('💸 Purchases vs 💰 Sales (monthly)')
-            # Build monthly series
-            pm = pd.DataFrame(columns=['Month','Purchases'])
-            sm = pd.DataFrame(columns=['Month','Sales'])
-
-            if purchases_df is not None and not purchases_df.empty and 'date' in purchases_df.columns:
-                pview = _apply_date_range(purchases_df, 'date')
-                if not pview.empty:
-                    pview = pview.copy()
-                    pview['Month'] = _month_str(pview['date'])
-                    pm = pview.groupby('Month', dropna=False).agg(Purchases=('total_cost','sum')).reset_index()
-
-            if orders_df is not None and not orders_df.empty and 'order_date' in orders_df.columns:
-                oview = _apply_date_range(orders_df, 'order_date')
-                if 'status' in oview.columns:
-                    oview = oview[~oview['status'].astype(str).str.lower().isin(['draft','cancelled','canceled'])]
-                if not oview.empty:
-                    oview = oview.copy()
-                    oview['Month'] = _month_str(oview['order_date'])
-                    sm = oview.groupby('Month', dropna=False).agg(Sales=('total','sum')).reset_index()
-
-            merged = pd.merge(pm, sm, on='Month', how='outer').fillna(0)
-            if not merged.empty:
-                merged = merged.sort_values('Month')
-                fig = go.Figure()
-                fig.add_trace(go.Bar(x=merged['Month'], y=merged['Purchases'], name='Purchases'))
-                fig.add_trace(go.Scatter(x=merged['Month'], y=merged['Sales'], name='Sales', yaxis='y2'))
-                fig.update_layout(
-                    height=420,
-                    xaxis_title='Month',
-                    yaxis_title=f'Purchases ({currency})',
-                    yaxis2=dict(title=f'Sales ({currency})', overlaying='y', side='right'),
-                    legend=dict(orientation='h')
-                )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.caption('Not enough data in the selected range.')
-
-        with right:
-            st.subheader('📦 Stock movement heatmap')
-            if movements_df is None or movements_df.empty:
-                st.caption('No stock movements logged yet.')
-            else:
-                dcol = _col(movements_df, 'movement_date', 'date', 'created_date')
-                qtycol = _col(movements_df, 'delta_qty', 'quantity', 'qty')
-                dircol = _col(movements_df, 'direction', 'in_out', 'type')
-
-                mv = movements_df.copy()
-                if dcol:
-                    mv = _apply_date_range(mv, dcol)
-                    mv['Date'] = pd.to_datetime(mv[dcol], errors='coerce').dt.date
+def fg_move():
+    if locked("move stock"):
+        return
+    df = T("composite_products")
+    by = {r["id_composite"]: r for r in df[df["status"].str.lower() != "inactive"].sort_values("name").to_dict("records")}
+    if not by:
+        st.info("Create a product first.")
+        return
+    wh = warehouses()
+    mode = st.radio("What are you recording?", ["Transfer", "Count", "Opening Balance", "Adjustment IN", "Adjustment OUT"], format_func={"Transfer": "Move between warehouses", "Count": "I counted it", "Opening Balance": "Opening stock", "Adjustment IN": "Add units", "Adjustment OUT": "Remove units"}.get, horizontal=True, key="fg_m")
+    c = st.columns([2, 1.4, 1.4])
+    i = pick_in(c[0], "Product", by, "fg_i", lambda x: by[x]["name"])
+    w = pick_in(c[1], "From" if mode == "Transfer" else "Warehouse", wh, "fg_w")
+    to = pick_in(c[2], "To", [x for x in wh if x != w], "fg_to") if mode == "Transfer" else None
+    g = on_hand()
+    have = float(g.loc[(g["composite_id"] == i) & (g["warehouse"] == w), "units"].sum())
+    st.write(f"**{plural(have, 'unit')}** in {w} now.")
+    with st.form(f"fg_{mode}_{i}_{w}_{st.session_state.get('fg_n', 0)}"):
+        c = st.columns([1, 1, 1, 2])
+        q = c[0].number_input("Counted units" if mode == "Count" else "Units", min_value=0.0, value=max(have, 0.0) if mode == "Count" else 0.0, step=1.0)
+        d = c[1].date_input("Date", today())
+        cost = c[2].number_input(f"Cost per unit, {CUR}", min_value=0.0, step=1.0, help="Optional", disabled=mode not in {"Opening Balance", "Adjustment IN"})
+        notes = c[3].text_input("Notes")
+        go_ = st.form_submit_button("Save movement", type="primary")
+    if go_:
+        def save():
+            if q <= 0 and mode != "Count":
+                raise UserError("Enter how many units.")
+            if mode == "Transfer" and not to:
+                raise UserError("Add a second warehouse in Orders, Warehouses.")
+            base = {"composite_id": i, "composite_name": by[i]["name"], "movement_date": d, "currency": CUR, "notes": notes}
+            with tx() as t:
+                t.get("composite_products", i)  # trava para a conferência valer
+                hv = fg_stock(t, i, w)
+                if mode in {"Transfer", "Adjustment OUT"} and q > hv + 1e-9:
+                    raise UserError(f"Only {fmt(hv)} units in {w}.")
+                if mode == "Transfer":
+                    rows = [{**base, "warehouse": w, "quantity_units": -q, "reason": "Transfer OUT"}, {**base, "warehouse": to, "quantity_units": q, "reason": "Transfer IN"}]
+                elif mode == "Count":
+                    if abs(q - hv) < 1e-9:
+                        raise UserError("The stock already has this number.")
+                    rows = [{**base, "warehouse": w, "quantity_units": q - hv, "reason": "Stock Count"}]
                 else:
-                    mv['Date'] = pd.NaT
-
-                if qtycol:
-                    mv['Qty'] = pd.to_numeric(mv[qtycol], errors='coerce').fillna(0)
-                else:
-                    mv['Qty'] = 0
-
-                if dircol:
-                    mv['Dir'] = mv[dircol].astype(str)
-                else:
-                    mv['Dir'] = 'N/A'
-
-                # Daily IN/OUT
-                day = mv.groupby(['Date','Dir']).agg(Qty=('Qty','sum')).reset_index()
-                if not day.empty:
-                    pivot = day.pivot(index='Date', columns='Dir', values='Qty').fillna(0)
-                    # show as heatmap per day (sum abs)
-                    pivot['Total'] = pivot.abs().sum(axis=1)
-                    fig = go.Figure(data=go.Heatmap(
-                        x=[str(d) for d in pivot.index],
-                        y=['Total'],
-                        z=[pivot['Total'].tolist()],
-                        colorbar=dict(title='Abs qty')
-                    ))
-                    fig.update_layout(height=180, margin=dict(l=10,r=10,t=30,b=10), title='Movement intensity')
-                    st.plotly_chart(fig, use_container_width=True)
-                    st.caption('Tip: open Inventory → Stock History for the detailed audit trail.')
-                else:
-                    st.caption('Not enough movement data in range.')
-
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    # -----------------------------
-    # 2) PRODUCTION
-    # -----------------------------
-    with tabs[1]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader('🏭 Production analytics')
-
-        if batches_df is None or batches_df.empty:
-            st.info('No batches yet. Create a batch in Production to unlock these charts.')
-        else:
-            b = batches_df.copy()
-            dcol = _col(b, 'planned_date', 'created_date')
-            fcol = _col(b, 'finished_date', 'end_date')
-            pvol = _col(b, 'planned_volume_l', 'planned_volume')
-            bvol = _col(b, 'brewed_volume_l')
-            loss = _col(b, 'loss_l')
-            status = _col(b, 'status')
-            stage = _col(b, 'stage')
-            recipe = _col(b, 'recipe_name', 'product_name')
-            vessel = _col(b, 'current_vessel', 'vessel')
-
-            if dcol:
-                b = _apply_date_range(b, dcol)
-
-            # KPIs
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                st.metric('Batches (range)', len(b))
-            with c2:
-                if status:
-                    active = int(b[status].astype(str).str.lower().isin(['brewing','fermenting','conditioning','packaging','in progress']).sum())
-                else:
-                    active = 0
-                st.metric('Active / WIP', active)
-            with c3:
-                total_planned = float(pd.to_numeric(b.get(pvol, 0), errors='coerce').fillna(0).sum() or 0) if pvol else 0.0
-                st.metric('Planned volume (L)', f"{total_planned:,.0f}")
-            with c4:
-                total_brewed = float(pd.to_numeric(b.get(bvol, 0), errors='coerce').fillna(0).sum() or 0) if bvol else 0.0
-                st.metric('Brewed volume (L)', f"{total_brewed:,.0f}")
-
-            st.markdown('---')
-            left, right = st.columns(2)
-
-            with left:
-                st.subheader('Volume by month')
-                if dcol and pvol:
-                    tmp = b.copy()
-                    tmp[dcol] = pd.to_datetime(tmp[dcol], errors='coerce')
-                    tmp['Month'] = _month_str(tmp[dcol])
-                    tmp['Planned'] = pd.to_numeric(tmp[pvol], errors='coerce').fillna(0)
-                    if bvol:
-                        tmp['Brewed'] = pd.to_numeric(tmp[bvol], errors='coerce').fillna(0)
-                    else:
-                        tmp['Brewed'] = 0
-
-                    m = tmp.groupby('Month').agg(Planned=('Planned','sum'), Brewed=('Brewed','sum')).reset_index().sort_values('Month')
-                    fig = go.Figure()
-                    fig.add_trace(go.Bar(x=m['Month'], y=m['Planned'], name='Planned (L)'))
-                    fig.add_trace(go.Scatter(x=m['Month'], y=m['Brewed'], name='Brewed (L)', yaxis='y2'))
-                    fig.update_layout(height=420, yaxis_title='Planned (L)', yaxis2=dict(title='Brewed (L)', overlaying='y', side='right'), legend=dict(orientation='h'))
-                    st.plotly_chart(fig, use_container_width=True)
-                else:
-                    st.caption('Need planned_date + planned_volume_l columns.')
-
-            with right:
-                st.subheader('Stage / status mix')
-                if stage and status:
-                    tmp = b.copy()
-                    tmp['Stage'] = tmp[stage].astype(str)
-                    tmp['Status'] = tmp[status].astype(str)
-                    c = tmp.groupby(['Stage','Status']).size().reset_index(name='Count')
-                    if not c.empty:
-                        fig = px.treemap(c, path=['Stage','Status'], values='Count')
-                        fig.update_layout(height=420, margin=dict(l=10,r=10,t=30,b=10))
-                        st.plotly_chart(fig, use_container_width=True)
-                    else:
-                        st.caption('No stage/status data.')
-                else:
-                    st.caption('Need stage + status columns in production_batches.')
-
-            st.markdown('---')
-            st.subheader('Top recipes by brewed volume')
-            if recipe and bvol:
-                tmp = b.copy()
-                tmp['Recipe'] = tmp[recipe].astype(str)
-                tmp['Brewed'] = pd.to_numeric(tmp[bvol], errors='coerce').fillna(0)
-                top = tmp.groupby('Recipe').agg(Brewed=('Brewed','sum')).reset_index().sort_values('Brewed', ascending=False).head(12)
-                if not top.empty:
-                    fig = px.bar(top, x='Recipe', y='Brewed')
-                    fig.update_layout(height=360, xaxis_title='Recipe', yaxis_title='Brewed volume (L)')
-                    st.plotly_chart(fig, use_container_width=True)
-
-            # Vessel utilization (simple)
-            st.subheader('Vessel utilization (current)')
-            if vessel:
-                tmp = b.copy()
-                tmp['Vessel'] = tmp[vessel].fillna('Unassigned').astype(str)
-                v = tmp.groupby('Vessel').size().reset_index(name='Batches').sort_values('Batches', ascending=False)
-                fig = px.bar(v.head(20), x='Vessel', y='Batches')
-                fig.update_layout(height=320)
-                st.plotly_chart(fig, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # -----------------------------
-    # 3) INVENTORY
-    # -----------------------------
-    with tabs[2]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader('📦 Inventory analytics')
-
-        subtabs = st.tabs(['Ingredients', 'Finished goods', 'Movement flow'])
-
-        # Ingredients
-        with subtabs[0]:
-            if ingredients_df is None or ingredients_df.empty:
-                st.info('No ingredients yet.')
-            else:
-                df = ingredients_df.copy()
-                try:
-                    if 'effective_unit_cost' not in df.columns:
-                        df['effective_unit_cost'] = df.apply(_ingredient_effective_unit_cost, axis=1)
-                except Exception:
-                    df['effective_unit_cost'] = pd.to_numeric(df.get('unit_cost', 0), errors='coerce').fillna(0)
-                # Use the actual stock column from the DB schema (supports both 'stock' and 'quantity_in_stock')
-                _stock_col = _col(df, 'stock', 'quantity_in_stock')
-                if _stock_col:
-                    df['stock'] = pd.to_numeric(df[_stock_col], errors='coerce').fillna(0)
-                else:
-                    df['stock'] = 0.0
-                df['value'] = df['stock'] * pd.to_numeric(df.get('effective_unit_cost', 0), errors='coerce').fillna(0)
-
-                c1, c2 = st.columns(2)
-                with c1:
-                    by_cat = None
-                    if 'category' in df.columns:
-                        by_cat = df.groupby(df['category'].fillna('Uncategorized')).agg(Value=('value','sum'), Items=('name','count')).reset_index().rename(columns={'category':'Category'})
-                    else:
-                        by_cat = pd.DataFrame({'Category':['All'], 'Value':[df['value'].sum()], 'Items':[len(df)]})
-                    fig = px.pie(by_cat, names='Category', values='Value', hole=0.35)
-                    fig.update_layout(height=360, title='Stock value by category')
-                    st.plotly_chart(fig, use_container_width=True)
-                with c2:
-                    top = df.sort_values('value', ascending=False).head(15)
-                    fig = px.bar(top, x='name', y='value')
-                    fig.update_layout(height=360, title='Top ingredients by stock value', xaxis_title='Ingredient', yaxis_title=f'Value ({currency})')
-                    st.plotly_chart(fig, use_container_width=True)
-
-                st.markdown('---')
-                st.subheader('What is tying up cash right now?')
-                show_cols = [c for c in ['name','category','manufacturer','stock','unit','effective_unit_cost','value','low_stock_threshold','expiry_date'] if c in df.columns]
-                st.dataframe(df[show_cols].sort_values('value', ascending=False), use_container_width=True)
-
-        # Finished goods
-        with subtabs[1]:
-            if inv_df is None or inv_df.empty:
-                st.info('No finished goods movements yet. (They are created when you keg + fulfill orders.)')
-            else:
-                cid = _col(inv_df, 'composite_id')
-                cname = _col(inv_df, 'composite_name')
-                wh = _col(inv_df, 'warehouse')
-                q = _col(inv_df, 'quantity_units')
-
-                df = inv_df.copy()
-                if q:
-                    df['Qty'] = pd.to_numeric(df[q], errors='coerce').fillna(0)
-                else:
-                    df['Qty'] = 0
-                if cname:
-                    df['Product'] = df[cname].astype(str)
-                else:
-                    df['Product'] = df.get('composite_name', 'Product').astype(str)
-                df['Warehouse'] = df[wh].fillna('N/A').astype(str) if wh else 'N/A'
-
-                view = df.groupby(['Warehouse','Product']).agg(Units=('Qty','sum')).reset_index()
-                view = view.sort_values('Units', ascending=False)
-
-                c1, c2 = st.columns(2)
-                with c1:
-                    fig = px.bar(view.head(25), x='Product', y='Units', color='Warehouse')
-                    fig.update_layout(height=380, title='On-hand units (top products)')
-                    st.plotly_chart(fig, use_container_width=True)
-                with c2:
-                    by_wh = view.groupby('Warehouse').agg(Units=('Units','sum')).reset_index()
-                    fig = px.pie(by_wh, names='Warehouse', values='Units', hole=0.35)
-                    fig.update_layout(height=380, title='Finished goods distribution by warehouse')
-                    st.plotly_chart(fig, use_container_width=True)
-
-                st.dataframe(view, use_container_width=True)
-
-        # Movement flow
-        with subtabs[2]:
-            if movements_df is None or movements_df.empty:
-                st.info('No stock movements yet.')
-            else:
-                mv = movements_df.copy()
-                dcol = _col(mv, 'movement_date', 'date', 'created_date')
-                reason = _col(mv, 'reason')
-                src = _col(mv, 'source')
-                dst = _col(mv, 'destination')
-                qty = _col(mv, 'delta_qty', 'quantity', 'qty')
-
-                if dcol:
-                    mv = _apply_date_range(mv, dcol)
-                    mv[dcol] = pd.to_datetime(mv[dcol], errors='coerce')
-
-                mv['Qty'] = pd.to_numeric(mv.get(qty, 0), errors='coerce').fillna(0)
-                mv['Reason'] = mv.get(reason).fillna('N/A').astype(str) if reason else 'N/A'
-                mv['Source'] = mv.get(src).fillna('N/A').astype(str) if src else 'N/A'
-                mv['Destination'] = mv.get(dst).fillna('N/A').astype(str) if dst else 'N/A'
-
-                # Simple sankey: Source -> Reason -> Destination, using abs qty
-                s = mv.groupby(['Source','Reason','Destination']).agg(Flow=('Qty', lambda x: float(np.abs(pd.to_numeric(x, errors='coerce').fillna(0)).sum()))).reset_index()
-                s = s[s['Flow'] > 0].sort_values('Flow', ascending=False).head(60)
-
-                if s.empty:
-                    st.caption('No movement flow in range.')
-                else:
-                    labels = pd.Index(pd.concat([s['Source'], s['Reason'], s['Destination']]).unique()).tolist()
-                    idx = {k:i for i,k in enumerate(labels)}
-
-                    # Source->Reason
-                    src_nodes = s['Source'].map(idx)
-                    mid_nodes = s['Reason'].map(idx)
-                    dst_nodes = s['Destination'].map(idx)
-
-                    fig = go.Figure(data=[go.Sankey(
-                        node=dict(pad=10, thickness=12, label=labels),
-                        link=dict(
-                            source=pd.concat([src_nodes, mid_nodes]).tolist(),
-                            target=pd.concat([mid_nodes, dst_nodes]).tolist(),
-                            value=pd.concat([s['Flow'], s['Flow']]).tolist(),
-                        )
-                    )])
-                    fig.update_layout(height=520, title='Stock flow (abs qty) — Source → Reason → Destination')
-                    st.plotly_chart(fig, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # -----------------------------
-    # 4) PURCHASES
-    # -----------------------------
-    with tabs[3]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader('🛒 Purchases analytics')
-
-        if purchases_df is None or purchases_df.empty:
-            st.info('No purchases yet.')
-        else:
-            p = purchases_df.copy()
-            if 'date' in p.columns:
-                p = _apply_date_range(p, 'date')
-                p['date'] = pd.to_datetime(p['date'], errors='coerce')
-
-            p['total_cost'] = pd.to_numeric(p.get('total_cost', 0), errors='coerce').fillna(0)
-            p['quantity'] = pd.to_numeric(p.get('quantity', 0), errors='coerce').fillna(0)
-
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                st.metric('Transactions', len(p))
-            with c2:
-                st.metric('Total spent', f"{float(p['total_cost'].sum() or 0):,.0f} {currency}")
-            with c3:
-                st.metric('Avg spend / transaction', f"{float(p['total_cost'].mean() or 0):,.0f} {currency}")
-            with c4:
-                top_sup = ''
-                try:
-                    if 'supplier' in p.columns and p['supplier'].notna().any():
-                        top_sup = p.groupby('supplier')['total_cost'].sum().sort_values(ascending=False).index[0]
-                except Exception:
-                    top_sup = ''
-                st.metric('Top supplier', top_sup or '—')
-
-            st.markdown('---')
-            c1, c2 = st.columns(2)
-            with c1:
-                st.subheader('Spend by month')
-                if 'date' in p.columns and p['date'].notna().any():
-                    p['Month'] = _month_str(p['date'])
-                    m = p.groupby('Month').agg(Spent=('total_cost','sum')).reset_index().sort_values('Month')
-                    fig = px.bar(m, x='Month', y='Spent')
-                    fig.update_layout(height=360, yaxis_title=f'Spent ({currency})')
-                    st.plotly_chart(fig, use_container_width=True)
-            with c2:
-                st.subheader('Top suppliers')
-                if 'supplier' in p.columns and p['supplier'].notna().any():
-                    s = p.groupby('supplier').agg(Spent=('total_cost','sum')).reset_index().sort_values('Spent', ascending=False).head(15)
-                    fig = px.bar(s, x='supplier', y='Spent')
-                    fig.update_layout(height=360, xaxis_title='Supplier', yaxis_title=f'Spent ({currency})')
-                    st.plotly_chart(fig, use_container_width=True)
-
-            st.markdown('---')
-            st.subheader('What are we buying the most? (top ingredients)')
-            if 'ingredient' in p.columns:
-                top = p.groupby('ingredient').agg(Spent=('total_cost','sum'), Qty=('quantity','sum')).reset_index().sort_values('Spent', ascending=False).head(20)
-                fig = px.scatter(top, x='Qty', y='Spent', hover_name='ingredient')
-                fig.update_layout(height=380, xaxis_title='Total quantity', yaxis_title=f'Total spent ({currency})')
-                st.plotly_chart(fig, use_container_width=True)
-                st.dataframe(top, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # -----------------------------
-    # 5) ORDERS & DELIVERIES
-    # -----------------------------
-    with tabs[4]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader('🚚 Orders & deliveries analytics')
-
-        if orders_df is None or orders_df.empty:
-            st.info('No sales orders yet.')
-        else:
-            o = orders_df.copy()
-            # Ensure date columns
-            for c in ['order_date','delivery_date','confirmed_date','fulfilled_date','created_date']:
-                if c in o.columns:
-                    o[c] = pd.to_datetime(o[c], errors='coerce')
-
-            if 'order_date' in o.columns:
-                o = _apply_date_range(o, 'order_date')
-
-            if 'status' in o.columns:
-                o['Status'] = o['status'].astype(str)
-            else:
-                o['Status'] = 'N/A'
-
-            o['Total'] = pd.to_numeric(o.get('total', 0), errors='coerce').fillna(0)
-
-            # KPIs
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                st.metric('Orders (range)', len(o))
-            with c2:
-                st.metric('Revenue (range)', f"{float(o['Total'].sum() or 0):,.0f} {currency}")
-            with c3:
-                st.metric('Avg order value', f"{float(o['Total'].mean() or 0):,.0f} {currency}")
-            with c4:
-                fulfilled = 0
-                if 'fulfilled_date' in o.columns:
-                    fulfilled = int(o['fulfilled_date'].notna().sum())
-                st.metric('Fulfilled', fulfilled)
-
-            st.markdown('---')
-            c1, c2 = st.columns(2)
-
-            with c1:
-                st.subheader('Status funnel')
-                funnel = o.groupby('Status').size().reset_index(name='Count').sort_values('Count', ascending=False)
-                fig = px.bar(funnel, x='Status', y='Count')
-                fig.update_layout(height=340)
-                st.plotly_chart(fig, use_container_width=True)
-
-            with c2:
-                st.subheader('Revenue by month')
-                if 'order_date' in o.columns and o['order_date'].notna().any():
-                    o['Month'] = _month_str(o['order_date'])
-                    m = o.groupby('Month').agg(Revenue=('Total','sum')).reset_index().sort_values('Month')
-                    fig = px.line(m, x='Month', y='Revenue', markers=True)
-                    fig.update_layout(height=340, yaxis_title=f'Revenue ({currency})')
-                    st.plotly_chart(fig, use_container_width=True)
-
-            st.markdown('---')
-            st.subheader('On-time delivery (Fulfilled vs requested delivery date)')
-            if 'delivery_date' in o.columns and 'fulfilled_date' in o.columns:
-                tmp = o.copy()
-                tmp = tmp[tmp['delivery_date'].notna() & tmp['fulfilled_date'].notna()]
-                if tmp.empty:
-                    st.caption('No fulfilled orders with a delivery date in the selected range.')
-                else:
-                    tmp['LateDays'] = (tmp['fulfilled_date'].dt.date - tmp['delivery_date'].dt.date).apply(lambda x: getattr(x, 'days', 0))
-                    tmp['OnTime'] = tmp['LateDays'] <= 0
-                    on_time_rate = float(tmp['OnTime'].mean() * 100.0)
-
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        st.metric('On-time %', f"{on_time_rate:.1f}%")
-                    with c2:
-                        st.metric('Avg days late', f"{float(tmp['LateDays'].clip(lower=0).mean() or 0):.1f}")
-                    with c3:
-                        st.metric('Worst delay (days)', f"{int(tmp['LateDays'].max() or 0)}")
-
-                    fig = px.histogram(tmp, x='LateDays', nbins=20)
-                    fig.update_layout(height=360, xaxis_title='Days late (<=0 means on time or early)')
-                    st.plotly_chart(fig, use_container_width=True)
-
-                    # Breakdown by deposit/warehouse
-                    if 'deposit_name' in tmp.columns:
-                        b = tmp.groupby('deposit_name').agg(OnTime=('OnTime','mean'), Orders=('OnTime','size')).reset_index()
-                        b['OnTime%'] = b['OnTime'] * 100
-                        fig = px.bar(b.sort_values('OnTime%'), x='deposit_name', y='OnTime%')
-                        fig.update_layout(height=320, xaxis_title='Deposit', yaxis_title='On-time %')
-                        st.plotly_chart(fig, use_container_width=True)
-
-            st.markdown('---')
-            st.subheader('Top customers')
-            if 'customer_name' in o.columns:
-                t = o.groupby('customer_name').agg(Revenue=('Total','sum'), Orders=('Total','size')).reset_index().sort_values('Revenue', ascending=False).head(20)
-                fig = px.bar(t, x='customer_name', y='Revenue')
-                fig.update_layout(height=360, xaxis_title='Customer', yaxis_title=f'Revenue ({currency})')
-                st.plotly_chart(fig, use_container_width=True)
-                st.dataframe(t, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # -----------------------------
-    # 6) REPORT BUILDER (generic pivot -> chart)
-    # -----------------------------
-    with tabs[5]:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader('🧱 Report Builder')
-        st.caption('Build quick charts from any table without writing SQL. Great for ad-hoc questions.')
-
-        datasets = {
-            'Ingredients': ingredients_df,
-            'Stock movements': movements_df,
-            'Purchases (normalized)': purchases_df,
-            'Production batches': batches_df,
-            'Production consumptions': cons_df,
-            'Kegging runs': keg_df,
-            'Sales orders': orders_df,
-            'Sales order items': order_items_df,
-            'Finished goods inventory': inv_df,
-        }
-
-        ds_name = st.selectbox('Dataset', list(datasets.keys()), index=2, key='rb_ds')
-        df = datasets.get(ds_name, pd.DataFrame())
-
-        if df is None or df.empty:
-            st.info('This dataset is empty.')
-        else:
-            cols = df.columns.tolist()
-            # Suggest a date column if present
-            date_candidates = [c for c in cols if 'date' in c.lower() or c.lower().endswith('_at')]
-            num_candidates = [c for c in cols if pd.api.types.is_numeric_dtype(df[c]) or c.lower() in {'total','total_cost','line_total','quantity','delta_qty','planned_volume_l','brewed_volume_l','units_produced','quantity_units'}]
-            cat_candidates = [c for c in cols if c not in num_candidates and c not in date_candidates]
-
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                xcol = st.selectbox('X (group by)', cols, index=cols.index(date_candidates[0]) if date_candidates else 0, key='rb_x')
-            with c2:
-                ycol = st.selectbox('Y (metric)', num_candidates if num_candidates else cols, index=0, key='rb_y')
-            with c3:
-                agg = st.selectbox('Aggregation', ['sum','mean','count','min','max'], index=0, key='rb_agg')
-            with c4:
-                chart = st.selectbox('Chart', ['bar','line','area','scatter'], index=0, key='rb_chart')
-
-            color_by = st.selectbox('Color (optional)', ['—'] + cols, index=0, key='rb_color')
-
-            view = df.copy()
-            # If x is date-like, bucket by granularity
-            try:
-                if xcol in date_candidates:
-                    view[xcol] = pd.to_datetime(view[xcol], errors='coerce')
-                    view = view[(view[xcol] >= pd.to_datetime(start)) & (view[xcol] <= pd.to_datetime(end))]
-                    if gran == 'Month':
-                        view['__bucket'] = _month_str(view[xcol])
-                    elif gran == 'Week':
-                        view['__bucket'] = view[xcol].dt.to_period('W').astype(str)
-                    else:
-                        view['__bucket'] = view[xcol].dt.date.astype(str)
-                    gcol = '__bucket'
-                else:
-                    gcol = xcol
-            except Exception:
-                gcol = xcol
-
-            # Clean numeric
-            if agg != 'count':
-                view[ycol] = pd.to_numeric(view.get(ycol), errors='coerce')
-
-            group_cols = [gcol]
-            if color_by != '—' and color_by in view.columns:
-                group_cols.append(color_by)
-
-            if agg == 'count':
-                out = view.groupby(group_cols).size().reset_index(name='value')
-            else:
-                out = view.groupby(group_cols).agg(value=(ycol, agg)).reset_index()
-
-            if out.empty:
-                st.warning('No data after filters.')
-            else:
-                # Sort bucketed time
-                if gcol == '__bucket':
-                    out = out.sort_values('__bucket')
-                
-                if chart == 'bar':
-                    fig = px.bar(out, x=gcol, y='value', color=color_by if color_by != '—' else None)
-                elif chart == 'line':
-                    fig = px.line(out, x=gcol, y='value', color=color_by if color_by != '—' else None, markers=True)
-                elif chart == 'area':
-                    fig = px.area(out, x=gcol, y='value', color=color_by if color_by != '—' else None)
-                else:
-                    fig = px.scatter(out, x=gcol, y='value', color=color_by if color_by != '—' else None)
-
-                fig.update_layout(height=420, xaxis_title=xcol)
-                st.plotly_chart(fig, use_container_width=True)
-                st.dataframe(out, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-# -----------------------------
-# Breweries Page
-# -----------------------------
-elif page == "Breweries":
-    st.title("🏭 Breweries & Equipment Management")
-    
-    brew_tabs = ["📍 Breweries", "⚙️ Equipment", "📊 Overview"]
-    selected_brew_tab = st.radio("", brew_tabs, horizontal=True, key="breweries_tab")
-    
-    # Obter referências para as colunas usadas em toda a página
-    batches_df = data.get('production_batches', pd.DataFrame())
-    b_vessel_col = _col(batches_df, 'current_vessel')
-    b_id_col = _col(batches_df, 'id_batch', 'batch_id', 'id')
-    b_status_col = _col(batches_df, 'status')
-    b_code_col = _col(batches_df, 'batch_code')
-    
-    if selected_brew_tab == "📍 Breweries":
-        # Add Nova Beerria
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("➕ Add New Brewery / Production Location")
-        
-        with st.form("add_brewery_form", clear_on_submit=True):
-            col1, col2 = st.columns(2)
-            with col1:
-                brewery_name = st.text_input("Brewery Name*", key="new_brewery_name")
-                brewery_type = st.selectbox(
-                    "Brewery Type*",
-                    ["Production Brewery", "Pilot System", "Taproom Brewery", "Contract Brewery", "Experimental", "Other"],
-                    key="new_brewery_type"
-                )
-                address = st.text_input("Address", key="new_brewery_address")
-                city = st.text_input("City", key="new_brewery_city")
-                state = st.text_input("State/Province", key="new_brewery_state")
-                
-            with col2:
-                country = st.text_input("Country", value="Norway", key="new_brewery_country")
-                postal_code = st.text_input("Postal Code", key="new_brewery_postal")
-                contact_person = st.text_input("Contact Person", key="new_brewery_contact")
-                contact_phone = st.text_input("Contact Phone", placeholder="+47 XXX XX XXX", key="new_brewery_phone")
-                contact_email = st.text_input("Contact Email", key="new_brewery_email")
-            
-            # Configurações
-            st.markdown("---")
-            st.subheader("⚙️ Brewery Configuration")
-            
-            col_config1, col_config2, col_config3 = st.columns(3)
-            with col_config1:
-                default_batch_size = st.number_input(
-                    "Default Batch Size (L)*",
-                    min_value=10.0,
-                    max_value=10000.0,
-                    value=1000.0,
-                    step=50.0,
-                    key="new_brewery_batch"
-                )
-                annual_capacity = st.number_input(
-                    "Annual Capacity (hL)",
-                    min_value=1.0,
-                    value=100.0,
-                    step=10.0,
-                    key="new_brewery_capacity"
-                )
-            
-            with col_config2:
-                status = st.selectbox("Status*", ["Active", "Inactive", "Under Construction", "Maintenance"], key="new_brewery_status")
-                established_date = st.date_input("Established Date", datetime.now().date(), key="new_brewery_established")
-            
-            with col_config3:
-                has_lab = st.checkbox("Quality Lab Available", key="new_brewery_lab")
-            
-            description = st.text_area("Description / Notes", key="new_brewery_desc")
-            
-            submitted = st.form_submit_button("🏭 Add Brewery", type="primary", use_container_width=True)
-            if submitted:
-                if not brewery_name:
-                    st.error("Brewery name is required!")
-                else:
-                    new_brewery = {
-                        "name": brewery_name,
-                        "type": brewery_type,
-                        "address": address,
-                        "city": city,
-                        "state": state,
-                        "country": country,
-                        "postal_code": postal_code,
-                        "contact_person": contact_person,
-                        "contact_phone": contact_phone,
-                        "contact_email": contact_email,
-                        "default_batch_size": default_batch_size,
-                        "annual_capacity_hl": annual_capacity,
-                        "status": status,
-                        "established_date": established_date,
-                        "has_lab": 1 if has_lab else 0,
-                        "description": description
-                    }
-                    
-                    insert_data("breweries", new_brewery)
-                    data = get_all_data()
-                    st.success(f"✅ Brewery '{brewery_name}' added successfully!")
-                    st.rerun()
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-        
-        # Listar Beerrias Existentes
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📋 Existing Breweries")
-        
-        breweries_df = data.get("breweries", pd.DataFrame())
-        equipment_df_for_counts = data.get("equipment", pd.DataFrame())
-        equipment_counts = {}
-        if not equipment_df_for_counts.empty and "brewery_id" in equipment_df_for_counts.columns:
-            try:
-                equipment_counts = equipment_df_for_counts.groupby("brewery_id").size().to_dict()
-            except Exception:
-                equipment_counts = {}
-
-        if not breweries_df.empty:
-            # Filtros
-            col_filter1, col_filter2, col_filter3 = st.columns(3)
-            with col_filter1:
-                status_filter = st.selectbox("Filter by Status", ["All", "Active", "Inactive", "Under Construction", "Maintenance"], key="status_filter")
-            with col_filter2:
-                type_filter = st.selectbox("Filter by Type", ["All"] + sorted(breweries_df["type"].unique().tolist()), key="type_filter")
-            with col_filter3:
-                search_name = st.text_input("Search by Name", key="search_brewery")
-            
-            # Aplicar filtros
-            filtered_breweries = breweries_df.copy()
-            
-            if status_filter != "All":
-                filtered_breweries = filtered_breweries[filtered_breweries["status"] == status_filter]
-            
-            if type_filter != "All":
-                filtered_breweries = filtered_breweries[filtered_breweries["type"] == type_filter]
-            
-            if search_name:
-                filtered_breweries = filtered_breweries[filtered_breweries["name"].str.contains(search_name, case=False, na=False)]
-            
-            # Mostrar
-            for _, brewery in filtered_breweries.iterrows():
-                brewery_id = brewery.get('id_brewery', brewery.get('brewery_id', brewery.get('id')))
-                if brewery_id is None:
-                    brewery_id = _
-                brewery_id_str = str(brewery_id)
-                with st.expander(f"🏭 {brewery['name']} - {brewery['type']}", expanded=False):
-                    col_info1, col_info2, col_info3 = st.columns(3)
-                    
-                    with col_info1:
-                        st.write("**Location Info**")
-                        st.write(f"📍 {brewery.get('address', '')}")
-                        st.write(f"🏙️ {brewery.get('city', '')}, {brewery.get('state', '')}")
-                        st.write(f"🇳🇴 {brewery.get('country', '')}")
-                        st.write(f"📞 {brewery.get('contact_person', '')}")
-                        st.write(f"📧 {brewery.get('contact_email', '')}")
-                    
-                    with col_info2:
-                        st.write("**Production Info**")
-                        st.write(f"📦 Default Batch: {brewery.get('default_batch_size', 0):.0f}L")
-                        st.write(f"🏭 Annual Capacity: {brewery.get('annual_capacity_hl', 0):.0f} hL")
-                        est = brewery.get("established_date")
-                        est_str = "N/A"
-                        if est is not None and not (isinstance(est, float) and pd.isna(est)) and not pd.isna(est):
-                            try:
-                                est_dt = pd.to_datetime(est, errors="coerce")
-                                if pd.notna(est_dt):
-                                    est_str = est_dt.date().isoformat()
-                                else:
-                                    # if it's already a date-like object
-                                    if hasattr(est, "isoformat"):
-                                        est_str = est.isoformat()
-                                    else:
-                                        est_str = str(est)
-                            except Exception:
-                                if hasattr(est, "isoformat"):
-                                    est_str = est.isoformat()
-                                else:
-                                    est_str = str(est)
-                        st.write(f"📅 Established: {est_str}")
-                        eq_count = 0
-                        try:
-                            eq_count = int(equipment_counts.get(brewery_id, equipment_counts.get(str(brewery_id), 0)))
-                        except Exception:
-                            eq_count = 0
-                        st.write(f"⚙️ Equipment: {eq_count}")
-                    
-                    with col_info3:
-                        st.write("**Features**")
-                        if brewery.get('has_lab'):
-                            st.write("🔬 Quality Lab")
-                        
-                        st.write("**Status**")
-                        st.markdown(render_status_badge(brewery['status']), unsafe_allow_html=True)
-                    
-                    # Buttons
-                    col_edit, col_delete = st.columns(2)
-                    with col_edit:
-                        if st.button("Edit", key=f"edit_{brewery_id_str}", use_container_width=True):
-                            st.session_state['edit_brewery'] = brewery_id
-                    with col_delete:
-                        if st.button("🗑️ Delete", key=f"del_{brewery_id_str}", use_container_width=True, type="secondary"):
-                            st.session_state.delete_confirmation = {"type": "brewery", "id": brewery_id, "name": brewery['name']}
-                            st.rerun()
-
-                    
-                    if brewery.get('description'):
-                        st.markdown("---")
-                        st.write("**Description:**")
-                        st.write(brewery['description'])
-        else:
-            st.info("No breweries registered yet.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    if selected_brew_tab == "⚙️ Equipment":
-        # Modo de edição de equipamento
-        if st.session_state.get('edit_equipment'):
-            edit_eq_id = st.session_state['edit_equipment']
-            
-            # Buscar equipamento no banco
-            eq_df = query_to_df("SELECT * FROM equipment WHERE id_equipment = :id_equipment", {"id_equipment": edit_eq_id})
-            
-            if not eq_df.empty:
-                eq_data = eq_df.iloc[0]
-                
-                st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-                st.subheader(f"📝 Editing Equipment: {eq_data['name']}")
-                
-                # Formulário de edição
-                col_eq_edit1, col_eq_edit2, col_eq_edit3 = st.columns(3)
-                
-                with col_eq_edit1:
-                    equipment_name = st.text_input("Equipment Name*", value=eq_data['name'], key="edit_eq_name")
-                    equipment_type = st.selectbox(
-                        "Equipment Type*",
-                        [
-                            "Fermentation Tank", 
-                            "Bright Beer Tank (BBT)", 
-                            "Serving Tank", 
-                            "Brew Kettle", 
-                            "Mash Tun", 
-                            "Whirlpool", 
-                            "Heat Exchanger",
-                            "Hot Liquor Tank (HLT)",
-                            "Cold Liquor Tank (CLT)",
-                            "Glycol Unit", 
-                            "Pump", 
-                            "Filter",
-                            "Centrifuge",
-                            "Carbonation Stone",
-                            "Yeast Brink",
-                            "CIP System",
-                            "Other"
-                        ],
-                        index=[
-                            "Fermentation Tank", 
-                            "Bright Beer Tank (BBT)", 
-                            "Serving Tank", 
-                            "Brew Kettle", 
-                            "Mash Tun", 
-                            "Whirlpool", 
-                            "Heat Exchanger",
-                            "Hot Liquor Tank (HLT)",
-                            "Cold Liquor Tank (CLT)",
-                            "Glycol Unit", 
-                            "Pump", 
-                            "Filter",
-                            "Centrifuge",
-                            "Carbonation Stone",
-                            "Yeast Brink",
-                            "CIP System",
-                            "Other"
-                        ].index(eq_data['type']) if eq_data['type'] in [
-                            "Fermentation Tank", 
-                            "Bright Beer Tank (BBT)", 
-                            "Serving Tank", 
-                            "Brew Kettle", 
-                            "Mash Tun", 
-                            "Whirlpool", 
-                            "Heat Exchanger",
-                            "Hot Liquor Tank (HLT)",
-                            "Cold Liquor Tank (CLT)",
-                            "Glycol Unit", 
-                            "Pump", 
-                            "Filter",
-                            "Centrifuge",
-                            "Carbonation Stone",
-                            "Yeast Brink",
-                            "CIP System",
-                            "Other"
-                        ] else 0,
-                        key="edit_eq_type"
-                    )
-                    
-                    capacity = st.number_input(
-                        "Capacity (L)*",
-                        min_value=1.0,
-                        value=float(eq_data['capacity_liters']),
-                        step=1.0,
-                        key="edit_eq_capacity"
-                    )
-                
-                with col_eq_edit2:
-                    manufacturer = st.text_input("Manufacturer", value=eq_data.get('manufacturer', ''), key="edit_eq_manufacturer")
-                    model = st.text_input("Model", value=eq_data.get('model', ''), key="edit_eq_model")
-                    serial_number = st.text_input("Serial Number", value=eq_data.get('serial_number', ''), key="edit_eq_serial")
-                    
-                    if "Tank" in equipment_type:
-                        status_options = ["Empty", "In Use", "Cleaning", "Ready", "Maintenance", "Out of Service"]
-                    else:
-                        status_options = ["Operational", "Maintenance", "Out of Service", "In Use", "Standby"]
-                    
-                    current_status = eq_data.get('status', 'Operational')
-                    status_index = status_options.index(current_status) if current_status in status_options else 0
-                    status = st.selectbox("Status*", status_options, index=status_index, key="edit_eq_status")
-                
-                with col_eq_edit3:
-                    # Converter datas
-                    install_date = eq_data.get('install_date')
-                    if pd.notna(install_date):
-                        install_date_value = pd.to_datetime(install_date).date()
-                    else:
-                        install_date_value = datetime.now().date()
-                    
-                    install_date_edit = st.date_input("Installation Date", value=install_date_value, key="edit_eq_install")
-                    
-                    next_maintenance = eq_data.get('next_maintenance')
-                    if pd.notna(next_maintenance):
-                        next_maintenance_value = pd.to_datetime(next_maintenance).date()
-                    else:
-                        next_maintenance_value = datetime.now().date() + timedelta(days=90)
-                    
-                    next_maintenance_edit = st.date_input("Next Maintenance Due", value=next_maintenance_value, key="edit_eq_maintenance")
-                    
-                    if "Tank" in equipment_type:
-                        material_options = ["Stainless Steel", "Glass-Lined Steel", "Plastic", "Wood", "Other"]
-                        current_material = eq_data.get('material', 'Stainless Steel')
-                        material_index = material_options.index(current_material) if current_material in material_options else 0
-                        material = st.selectbox("Material", material_options, index=material_index, key="edit_eq_material")
-                        
-                        pressure_rating = st.number_input(
-                            "Pressure Rating (psi)", 
-                            min_value=0.0, 
-                            value=float(eq_data.get('pressure_rating', 15.0)), 
-                            step=0.5, 
-                            key="edit_eq_pressure"
-                        )
-                        has_jacket = st.checkbox("Temperature Jacket", value=bool(eq_data.get('has_jacket', True)), key="edit_eq_jacket")
-                        has_sight_glass = st.checkbox("Sight Glass", value=bool(eq_data.get('has_sight_glass', True)), key="edit_eq_sight")
-                    else:
-                        material_options = ["Stainless Steel", "Copper", "Plastic", "Other"]
-                        current_material = eq_data.get('material', 'Stainless Steel')
-                        material_index = material_options.index(current_material) if current_material in material_options else 0
-                        material = st.selectbox("Material", material_options, index=material_index, key="edit_eq_material_other")
-                
-                cleaning_options = ["After each use", "Daily", "Weekly", "Monthly", "As needed"]
-                current_cleaning = eq_data.get('cleaning_frequency', 'After each use')
-                cleaning_index = cleaning_options.index(current_cleaning) if current_cleaning in cleaning_options else 0
-                cleaning_frequency = st.selectbox(
-                    "Cleaning Frequency",
-                    cleaning_options,
-                    index=cleaning_index,
-                    key="edit_eq_cleaning"
-                )
-                
-                current_volume = st.number_input(
-                    "Current Volume (L)",
-                    min_value=0.0,
-                    max_value=capacity,
-                    value=float(eq_data.get('current_volume', 0.0)),
-                    step=1.0,
-                    key="edit_eq_current_volume"
-                )
-                
-                equipment_notes = st.text_area("Notes / Special Instructions", value=eq_data.get('notes', ''), key="edit_eq_notes")
-                
-                # Botões de ação
-                col_edit_btn1, col_edit_btn2, col_edit_btn3 = st.columns(3)
-                
-                with col_edit_btn1:
-                    if st.button("💾 Save Changes", type="primary", use_container_width=True, key="save_edit_eq"):
-                        updates = {
-                            "name": equipment_name,
-                            "type": equipment_type,
-                            "capacity_liters": capacity,
-                            "manufacturer": manufacturer,
-                            "model": model,
-                            "serial_number": serial_number,
-                            "material": material,
-                            "status": status,
-                            "current_volume": current_volume,
-                            "install_date": install_date_edit,
-                            "next_maintenance": next_maintenance_edit,
-                            "cleaning_frequency": cleaning_frequency,
-                            "notes": equipment_notes
-                        }
-                        
-                        if "Tank" in equipment_type:
-                            updates["pressure_rating"] = pressure_rating
-                            updates["has_jacket"] = 1 if has_jacket else 0
-                            updates["has_sight_glass"] = 1 if has_sight_glass else 0
-                        
-                        update_data("equipment", updates, "id_equipment = :id_equipment", {"id_equipment": edit_eq_id})
-                        data = get_all_data()
-                        st.success(f"✅ Equipment '{equipment_name}' updated successfully!")
-                        
-                        del st.session_state['edit_equipment']
-                        st.rerun()
-                
-                with col_edit_btn2:
-                    if st.button("❌ Cancel", use_container_width=True, key="cancel_edit_eq"):
-                        del st.session_state['edit_equipment']
-                        st.rerun()
-                
-                with col_edit_btn3:
-                    if st.button("🗑️ Delete Equipment", type="secondary", use_container_width=True, key="delete_edit_eq"):
-                        delete_data("equipment", "id_equipment = :id_equipment", {"id_equipment": edit_eq_id})
-                        data = get_all_data()
-                        st.warning(f"Equipment '{eq_data['name']}' deleted!")
-                        
-                        del st.session_state['edit_equipment']
-                        st.rerun()
-                
-                st.markdown("</div>", unsafe_allow_html=True)
-                # st.stop()  # disabled
-        
-        # SEÇÃO PRINCIPAL DE EQUIPAMENTOS
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("⚙️ Manage Equipment")
-        
-        col_eq1, col_eq2 = st.columns(2)
-        with col_eq1:
-            breweries_df = data.get("breweries", pd.DataFrame())
-            if not breweries_df.empty:
-                brewery_name_col = _col(breweries_df, 'name', 'brewery_name')
-                brewery_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-
-                if not brewery_name_col:
-                    st.error("Breweries table is missing a name column.")
-                    # st.stop()  # disabled
-
-                brewery_options = breweries_df[brewery_name_col].astype(str).tolist()
-
-                # If we arrived here from a Brewery card ("View Equipment"), preselect that brewery.
-                preferred_id = st.session_state.get("selected_brewery")
-                if preferred_id is not None and brewery_id_col and preferred_id in set(breweries_df[brewery_id_col].astype(str).values):
-                    preferred_name = breweries_df.loc[breweries_df[brewery_id_col].astype(str) == str(preferred_id), brewery_name_col].iloc[0]
-                    st.session_state["equipment_brewery_select"] = str(preferred_name)
-
-                selected_brewery = st.selectbox(
-                    "Select Brewery for Equipment*",
-                    brewery_options,
-                    key="equipment_brewery_select",
-                )
-
-                match = breweries_df[breweries_df[brewery_name_col].astype(str) == str(selected_brewery)]
-                brewery_id = match[brewery_id_col].iloc[0] if (brewery_id_col and not match.empty) else None
-                if brewery_id is None:
-                    st.error("Selected brewery not found in the database (missing/unknown brewery id column).")
-                    # st.stop()  # disabled
-            else:
-                st.warning("⚠️ Please add a brewery first!")
-                brewery_id = None
-        
-        with col_eq2:
-            equipment_action = st.radio(
-                "Action",
-                ["Add New Equipment", "View/Edit Existing"],
-                horizontal=True
-            )
-        
-        if equipment_action == "Add New Equipment" and brewery_id:
-            st.markdown("---")
-            st.subheader(f"➕ Add Equipment to {selected_brewery}")
-
-            with st.form("add_equipment_form", clear_on_submit=True):
-                col_eq_form1, col_eq_form2, col_eq_form3 = st.columns(3)
-
-                with col_eq_form1:
-                    equipment_name = st.text_input("Equipment Name*", key="new_eq_name")
-                    equipment_type = st.selectbox(
-                        "Equipment Type*",
-                        [
-                            "Fermentation Tank",
-                            "Bright Beer Tank (BBT)",
-                            "Serving Tank",
-                            "Brew Kettle",
-                            "Mash Tun",
-                            "Whirlpool",
-                            "Heat Exchanger",
-                            "Hot Liquor Tank (HLT)",
-                            "Cold Liquor Tank (CLT)",
-                            "Glycol Unit",
-                            "Pump",
-                            "Chiller",
-                            "Compressor",
-                            "Keg Washer",
-                            "Can Filler",
-                            "Bottling Line",
-                            "Labeler",
-                            "Filter",
-                            "Centrifuge",
-                            "Carbonation Stone",
-                            "Yeast Brink",
-                            "CIP System",
-                            "Other",
-                        ],
-                        key="new_eq_type",
-                    )
-                    capacity = st.number_input(
-                        "Capacity (L)*",
-                        min_value=1.0,
-                        value=100.0,
-                        step=1.0,
-                        key="new_eq_capacity",
-                    )
-
-                with col_eq_form2:
-                    manufacturer = st.text_input("Manufacturer", key="new_eq_manufacturer")
-                    model = st.text_input("Model", key="new_eq_model")
-                    serial_number = st.text_input("Serial Number", key="new_eq_serial")
-
-                    if "Tank" in equipment_type:
-                        status_options = ["Empty", "In Use", "Cleaning", "Ready", "Maintenance", "Out of Service"]
-                    else:
-                        status_options = ["Operational", "Maintenance", "Out of Service", "In Use", "Standby"]
-
-                    status = st.selectbox("Status*", status_options, key="new_eq_status")
-
-                with col_eq_form3:
-                    install_date = st.date_input("Installation Date", datetime.now().date(), key="new_eq_install")
-                    next_maintenance = st.date_input(
-                        "Next Maintenance",
-                        datetime.now().date() + timedelta(days=90),
-                        key="new_eq_maintenance",
-                    )
-
-                    if "Tank" in equipment_type:
-                        material = st.selectbox(
-                            "Material",
-                            ["Stainless Steel", "Coated Steel", "Plastic", "Wood", "Other"],
-                            key="new_eq_material",
-                        )
-                        pressure_rating = st.number_input(
-                            "Pressure Rating (psi)",
-                            min_value=0.0,
-                            value=15.0,
-                            step=0.5,
-                            key="new_eq_pressure",
-                        )
-                        has_jacket = st.checkbox("Temperature Jacket", value=True, key="new_eq_jacket")
-                        has_sight_glass = st.checkbox("Sight Glass", value=True, key="new_eq_sight")
-                    else:
-                        material = st.selectbox(
-                            "Material",
-                            ["Stainless Steel", "Copper", "Plastic", "Other"],
-                            key="new_eq_material_other",
-                        )
-                        pressure_rating = None
-                        has_jacket = False
-                        has_sight_glass = False
-
-                    cleaning_frequency = st.selectbox(
-                        "Cleaning Frequency",
-                        ["After each use", "Daily", "Weekly", "Monthly", "As needed"],
-                        key="new_eq_cleaning",
-                    )
-
-                equipment_notes = st.text_area("Notes / Special Instructions", key="new_eq_notes")
-
-                submitted = st.form_submit_button("⚙️ Add Equipment", type="primary", use_container_width=True)
-
-            if submitted:
-                if not equipment_name:
-                    st.error("Equipment name is required!")
-                else:
-                    new_equipment = {
-                        "brewery_id": brewery_id,
-                        "name": equipment_name,
-                        "type": equipment_type,
-                        "capacity_liters": capacity,
-                        "manufacturer": manufacturer,
-                        "model": model,
-                        "serial_number": serial_number,
-                        "material": material,
-                        "status": status,
-                        "install_date": install_date,
-                        "next_maintenance": next_maintenance,
-                        "cleaning_frequency": cleaning_frequency,
-                        "cleaning_due": datetime.now().date() + timedelta(days=7),
-                        "notes": equipment_notes,
-                    }
-
-                    if "Tank" in equipment_type and pressure_rating is not None:
-                        new_equipment["pressure_rating"] = pressure_rating
-                        new_equipment["has_jacket"] = 1 if has_jacket else 0
-                        new_equipment["has_sight_glass"] = 1 if has_sight_glass else 0
-
-                    insert_data("equipment", new_equipment)
-                    data = get_all_data()
-                    st.success(f"✅ Equipment '{equipment_name}' added to {selected_brewery}!")
-                    st.rerun()
-
-        elif equipment_action == "View/Edit Existing":
-            st.markdown("---")
-            st.subheader("📋 Existing Equipment")
-            
-            equipment_df = data.get("equipment", pd.DataFrame())
-            if equipment_df.empty:
-                st.info("ℹ️ No equipment registered yet. Use **Add New Equipment** to create the first one.")
-            else:
-                # Ensure optional columns exist (prevents KeyError)
-                if "current_volume" not in equipment_df.columns:
-                    equipment_df["current_volume"] = 0.0
-                if "capacity_liters" not in equipment_df.columns:
-                    equipment_df["capacity_liters"] = 0.0
-                if "manufacturer" not in equipment_df.columns:
-                    equipment_df["manufacturer"] = ""
-                if "model" not in equipment_df.columns:
-                    equipment_df["model"] = ""
-
-                # Live occupancy (derived from active batches assigned to vessels)
-                batches_live = data.get("production_batches", pd.DataFrame())
-                vcol = _col(batches_live, "current_vessel", "vessel", "fermenter", "tank")
-                scol = _col(batches_live, "status")
-                volcol = _col(
-                    batches_live,
-                    "brewed_volume_l", "volume_brewed_l", "actual_volume_l",
-                    "planned_volume_l", "batch_volume_l", "batch_size", "batch_volume"
-                )
-                codecol = _col(batches_live, "batch_code", "code", "batch")
-
-                occ_map: dict[str, dict] = {}
-                if batches_live is not None and not batches_live.empty and vcol:
-                    for _, br in batches_live.iterrows():
-                        if scol and not _is_active_status(br.get(scol)):
-                            continue
-                        vname = str(br.get(vcol) or "").strip()
-                        if not vname:
-                            continue
-                        vol = 0.0
-                        if volcol:
-                            try:
-                                vol = float(br.get(volcol) or 0.0)
-                            except Exception:
-                                vol = 0.0
-                        bcode = ""
-                        if codecol:
-                            bcode = str(br.get(codecol) or "").strip()
-                        if not bcode:
-                            bcode = str(br.get("id_batch") or "").strip()
-                        if vname not in occ_map:
-                            occ_map[vname] = {"volume": 0.0, "batches": []}
-                        occ_map[vname]["volume"] += vol
-                        if bcode:
-                            occ_map[vname]["batches"].append(bcode)
-
-                # Normalize capacities to liters (handles 'hL' etc.)
-                try:
-                    equipment_df["capacity_liters"] = equipment_df["capacity_liters"].apply(lambda x: _capacity_to_l(x))
-                except Exception:
-                    pass
-
-                # Override status/current volume for display based on active batches
-                if "name" in equipment_df.columns:
-                    equipment_df["active_batches"] = equipment_df["name"].apply(
-                        lambda n: ", ".join(occ_map.get(str(n).strip(), {}).get("batches", []))
-                    )
-                    equipment_df["current_volume"] = equipment_df.apply(
-                        lambda r: float(occ_map.get(str(r.get("name")).strip(), {}).get("volume", r.get("current_volume", 0.0)) or 0.0),
-                        axis=1
-                    )
-                    equipment_df["status"] = equipment_df.apply(
-                        lambda r: "In Use" if str(r.get("name")).strip() in occ_map else str(r.get("status") or "Empty"),
-                        axis=1
-                    )
-                # Filtros
-                col_eq_filter1, col_eq_filter2, col_eq_filter3 = st.columns(3)
-                
-                with col_eq_filter1:
-                    eq_type_filter = st.selectbox(
-                        "Filter by Type", 
-                        ["All"] + sorted(equipment_df["type"].unique().tolist()),
-                        key="eq_type_filter"
-                    )
-                
-                with col_eq_filter2:
-                    eq_status_filter = st.selectbox(
-                        "Filter by Status",
-                        ["All", "Empty", "In Use", "Ready", "Cleaning", "Maintenance", "Operational"],
-                        key="eq_status_filter"
-                    )
-                
-                with col_eq_filter3:
-                    if not breweries_df.empty:
-                        brewery_filter = st.selectbox(
-                            "Filter by Brewery",
-                            ["All"] + breweries_df["name"].tolist(),
-                            key="eq_brewery_filter"
-                        )
-                    else:
-                        brewery_filter = "All"
-                
-                # Aplicar filtros
-                filtered_equipment = equipment_df.copy()
-                if 'current_volume' not in filtered_equipment.columns:
-                    filtered_equipment['current_volume'] = 0.0
-                if 'capacity_liters' not in filtered_equipment.columns:
-                    filtered_equipment['capacity_liters'] = 0.0
-                if 'manufacturer' not in filtered_equipment.columns:
-                    filtered_equipment['manufacturer'] = ''
-                if 'model' not in filtered_equipment.columns:
-                    filtered_equipment['model'] = ''
-                
-                if eq_type_filter != "All":
-                    filtered_equipment = filtered_equipment[filtered_equipment["type"] == eq_type_filter]
-                
-                if eq_status_filter != "All":
-                    filtered_equipment = filtered_equipment[filtered_equipment["status"] == eq_status_filter]
-                
-                if brewery_filter != "All" and not breweries_df.empty:
-                    brewery_name_col = _col(breweries_df, "name", "brewery_name")
-                    brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                    brewery_id_filter = None
-                    if brewery_name_col and brewery_id_col:
-                        m = breweries_df[breweries_df[brewery_name_col].astype(str) == str(brewery_filter)]
-                        brewery_id_filter = m[brewery_id_col].iloc[0] if not m.empty else None
-                    filtered_equipment = filtered_equipment[filtered_equipment["brewery_id"] == brewery_id_filter]
-                
-                if len(filtered_equipment) > 0:
-                    # Mostrar em cards
-                    cols = st.columns(2)
-                    for idx, (_, eq) in enumerate(filtered_equipment.iterrows()):
-                        with cols[idx % 2]:
-                            brewery_name = ""
-                            brewery_name_col = _col(breweries_df, "name", "brewery_name")
-                            brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                            if (not breweries_df.empty) and brewery_name_col and brewery_id_col and str(eq.get("brewery_id")) in set(breweries_df[brewery_id_col].astype(str).values):
-                                brewery_name = breweries_df.loc[breweries_df[brewery_id_col].astype(str) == str(eq.get("brewery_id")), brewery_name_col].iloc[0]
-                            
-                            occupancy_pct = (eq.get("current_volume", 0) / eq["capacity_liters"]) * 100 if eq["capacity_liters"] > 0 else 0
-                            
-                            status_colors = {
-                                "Empty": "#10b981",
-                                "In Use": "#3b82f6", 
-                                "Ready": "#8b5cf6",
-                                "Cleaning": "#f59e0b",
-                                "Maintenance": "#ef4444",
-                                "Operational": "#10b981"
-                            }
-                            card_color = status_colors.get(eq["status"], "#6b7280")
-                            
-                            # Verificar qual batch está ocupando
-                            active_batch_info = ""
-                            if eq.get('active_batches', ''):
-                                active_batch_info = f"Active batch: {eq.get('active_batches')}"
-                            elif eq.get('current_volume', 0) > 0:
-                                # Try to find which batch is in this vessel
-                                for _, br in batches_live.iterrows():
-                                    if str(br.get(vcol) or '').strip() == str(eq.get('name', '')).strip():
-                                        batch_status = str(br.get(scol) or '').strip().lower()
-                                        if batch_status not in {'completed', 'cancelled', 'canceled'}:
-                                            batch_code = br.get(codecol) or br.get('batch_code') or f"Batch #{br.get(b_id_col)}"
-                                            active_batch_info = f"Active: {batch_code}"
-                                            break
-                            
-                            with st.container():
-                                st.markdown(f"""
-                                <div style="border: 2px solid {card_color}; border-radius: 10px; padding: 1rem; margin-bottom: 1rem;">
-                                    <h4>{eq['name']}</h4>
-                                    <p><strong>Type:</strong> {eq['type']}</p>
-                                    <p><strong>Brewery:</strong> {brewery_name}</p>
-                                    <p><strong>Capacity:</strong> {eq['capacity_liters']:,}L</p>
-                                    <p><strong>Current:</strong> {eq['current_volume']:,}L ({occupancy_pct:.1f}%)</p>
-                                    <p><strong>{active_batch_info if active_batch_info else 'Status:'}</strong> {render_status_badge(eq['status'])}</p>
-                                    <p><strong>Manufacturer:</strong> {eq.get('manufacturer', 'N/A')}</p>
-                                </div>
-                                """, unsafe_allow_html=True)
-                                
-                                st.progress(max(0.0, min(1.0, float(occupancy_pct)/100.0)) if occupancy_pct is not None else 0.0)
-                                
-                                col_edit, col_dup, col_transfer, col_release = st.columns(4)
-                                with col_edit:
-                                    if st.button("📝 Edit", key=f"edit_eq_{eq['id_equipment']}", use_container_width=True):
-                                        st.session_state['edit_equipment'] = eq['id_equipment']
-                                        st.rerun()
-                                with col_dup:
-                                    if st.button("📄 Duplicate", key=f"dup_eq_{eq['id_equipment']}", use_container_width=True):
-                                        require_admin_action()
-                                        dup = eq.to_dict()
-                                        dup.pop('id_equipment', None)
-                                        dup.pop('created_date', None)
-                                        dup['name'] = "Copy of " + str(eq['name'])
-                                        insert_data('equipment', dup)
-                                        data = get_all_data()
-                                        st.success(f"✅ Duplicated equipment as '{dup['name']}'.")
-                                        st.rerun()
-                                with col_transfer:
-                                    if st.button("🔄 Transfer", key=f"transfer_eq_{eq['id_equipment']}", use_container_width=True):
-                                        st.session_state['transfer_source'] = eq['name']
-                                
-                                # NOVO BOTÃO: Desocupar tanque
-                                if eq.get('current_volume', 0) > 0 or eq.get('active_batches', ''):
-                                    with col_release:
-                                        if st.button("🔄 Release", key=f"release_eq_{eq['id_equipment']}", 
-                                                    use_container_width=True, type="secondary"):
-                                            require_admin_action()
-                                            vessel_name = str(eq.get('name', '')).strip()
-                                            
-                                            # Find and clear the vessel from any batch
-                                            if batches_live is not None and not batches_live.empty and vcol and b_id_col:
-                                                updated = False
-                                                for _, br in batches_live.iterrows():
-                                                    if str(br.get(vcol) or '').strip() == vessel_name:
-                                                        batch_id = br.get(b_id_col)
-                                                        update_data('production_batches', 
-                                                                  {'current_vessel': ''}, 
-                                                                  f"{b_id_col} = :id", 
-                                                                  {'id': batch_id})
-                                                        updated = True
-                                                
-                                                if updated:
-                                                    st.success(f"✅ Vessel '{vessel_name}' released successfully!")
-                                                    data = get_all_data()
-                                                    st.rerun()
-                                                else:
-                                                    st.warning("No active batch found in this vessel.")
-                    
-                    # Tabela detalhada
-                    st.markdown("---")
-                    st.subheader("Detailed View")
-                    display_cols = ["name", "type", "capacity_liters", "current_volume", "status", "manufacturer", "model"]
-                    existing_cols = [c for c in display_cols if c in filtered_equipment.columns]
-                    st.dataframe(
-                        filtered_equipment[existing_cols].rename(columns={
-                            "name": "Name",
-                            "type": "Type", 
-                            "capacity_liters": "Capacity (L)",
-                            "current_volume": "Current (L)",
-                            "status": "Status",
-                            "manufacturer": "Manufacturer",
-                            "model": "Model"
-                        }),
-                        use_container_width=True
-                    )
-                else:
-                    if brewery_filter != "All":
-                        st.info(f"ℹ️ No equipment registered for **{brewery_filter}** yet.")
-                    else:
-                        st.info("ℹ️ No equipment found with selected filters.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    if selected_brew_tab == "📊 Overview":
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📊 Breweries & Equipment Overview")
-        
-        breweries_df = data.get("breweries", pd.DataFrame())
-        equipment_df = data.get("equipment", pd.DataFrame())
-        
-        if not breweries_df.empty:
-            # Estatísticas
-            col_over1, col_over2, col_over3, col_over4 = st.columns(4)
-            
-            with col_over1:
-                total_breweries = len(breweries_df)
-                active_breweries = len(breweries_df[breweries_df["status"] == "Active"])
-                st.metric("Total Breweries", total_breweries, f"{active_breweries} active")
-            
-            with col_over2:
-                total_equipment = len(equipment_df)
-                tanks = len(equipment_df[equipment_df["type"].str.contains("Tank", na=False)])
-                st.metric("Total Equipment", total_equipment, f"{tanks} tanks")
-            
-            with col_over3:
-                total_capacity = breweries_df["default_batch_size"].sum() if "default_batch_size" in breweries_df.columns else 0
-                st.metric("Total Batch Capacity", f"{total_capacity:,.0f}L")
-            
-            with col_over4:
-                if not equipment_df.empty:
-                    equipment_in_use = len(equipment_df[equipment_df["status"] == "In Use"])
-                    utilization = (equipment_in_use / len(equipment_df) * 100) if len(equipment_df) > 0 else 0
-                    st.metric("Equipment Utilization", f"{utilization:.1f}%")
-                else:
-                    st.metric("Equipment Utilization", "0%")
-            
-            # Gráfico de distribuição
-            st.markdown("---")
-            st.subheader("🏭 Equipment Distribution by Brewery")
-            
-            if not equipment_df.empty:
-                equipment_by_brewery = []
-                for _, brewery in breweries_df.iterrows():
-                    brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                    b_id = brewery.get(brewery_id_col) if brewery_id_col else brewery.get("id_brewery")
-                    brewery_eq = equipment_df[equipment_df["brewery_id"].astype(str) == str(b_id)]
-                    
-                    equipment_by_brewery.append({
-                        "Brewery": brewery["name"],
-                        "Total Equipment": len(brewery_eq),
-                        "Tanks": len(brewery_eq[brewery_eq["type"].str.contains("Tank", na=False)]),
-                        "Fermenters": len(brewery_eq[brewery_eq["type"] == "Fermentation Tank"]),
-                        "BBTs": len(brewery_eq[brewery_eq["type"] == "Bright Beer Tank (BBT)"]),
-                        "Serving Tanks": len(brewery_eq[brewery_eq["type"] == "Serving Tank"])
-                    })
-                
-                eq_df = pd.DataFrame(equipment_by_brewery)
-                
-                fig = go.Figure()
-                
-                fig.add_trace(go.Bar(
-                    x=eq_df["Brewery"],
-                    y=eq_df["Total Equipment"],
-                    name="Total Equipment",
-                    marker_color="#4caf50"
-                ))
-                
-                fig.add_trace(go.Bar(
-                    x=eq_df["Brewery"],
-                    y=eq_df["Tanks"],
-                    name="Tanks",
-                    marker_color="#2196f3"
-                ))
-                
-                fig.update_layout(
-                    title="Equipment Count by Brewery",
-                    xaxis_title="Brewery",
-                    yaxis_title="Number of Equipment",
-                    barmode="group",
-                    height=400
-                )
-                
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # Tabela de capacidade
-                st.markdown("---")
-                st.subheader("📈 Capacity Overview")
-                
-                capacity_data = []
-                for _, brewery in breweries_df.iterrows():
-                    brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                    b_id = brewery.get(brewery_id_col) if brewery_id_col else brewery.get("id_brewery")
-                    brewery_eq = equipment_df[equipment_df["brewery_id"].astype(str) == str(b_id)]
-                    
-                    capacity_data.append({
-                        "Brewery": brewery["name"],
-                        "Type": brewery["type"],
-                        "Status": brewery["status"],
-                        "Default Batch (L)": brewery.get("default_batch_size", 0),
-                        "Total Tank Capacity (L)": brewery_eq[brewery_eq["type"].str.contains("Tank", na=False)]["capacity_liters"].sum(),
-                        "Equipment Count": len(brewery_eq),
-                        "Active Tanks": len(brewery_eq[(brewery_eq["type"].str.contains("Tank", na=False)) & (brewery_eq["status"] == "In Use")])
-                    })
-                
-                capacity_df = pd.DataFrame(capacity_data)
-                st.dataframe(capacity_df, use_container_width=True)
-            else:
-                st.info("Add equipment to see distribution charts")
-            
-            # (Dashboard) maintenance reminders disabled
-        else:
-            st.info("Add breweries and equipment to see overview statistics")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-
-# -----------------------------
-# Ingredients Page
-# -----------------------------
-elif page == "Ingredients":
-    st.title("🌾 Ingredients Management")
-    
-    # Tabs para Ingredients
-    tab_stock, tab_add, tab_categories, tab_history = st.tabs([
-        "📦 Current Stock",
-        "➕ Add/Edit Ingredients",
-        "📊 Categories & Analytics",
-        "📜 Stock History"
-    ])
-    
-    with tab_stock:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📦 Current Ingredient Stock")
-        
-        ingredients_df = data.get("ingredients", pd.DataFrame())
-        if not ingredients_df.empty:
-            # Filtros
-            col_filter1, col_filter2, col_filter3 = st.columns(3)
-            with col_filter1:
-                category_filter = st.selectbox(
-                    "Filter by Category",
-                    ["All"] + sorted(ingredients_df["category"].dropna().unique().tolist()),
-                    key="ing_category_filter"
-                )
-            with col_filter2:
-                manufacturer_filter = st.selectbox(
-                    "Filter by Manufacturer",
-                    ["All"] + sorted(ingredients_df["manufacturer"].dropna().unique().tolist()),
-                    key="ing_manufacturer_filter"
-                )
-            with col_filter3:
-                low_stock_only = st.checkbox("Show Low Stock Only", key="low_stock_check")
-            
-            # Aplicar filtros
-            filtered_ingredients = ingredients_df.copy()
-            # Effective unit cost respects manual overrides (if enabled)
-            if 'effective_unit_cost' not in filtered_ingredients.columns:
-                try:
-                    filtered_ingredients['effective_unit_cost'] = filtered_ingredients.apply(_ingredient_effective_unit_cost, axis=1)
-                except Exception:
-                    filtered_ingredients['effective_unit_cost'] = filtered_ingredients.get('unit_cost', 0)
-
-            if category_filter != "All":
-                filtered_ingredients = filtered_ingredients[filtered_ingredients["category"] == category_filter]
-            
-            if manufacturer_filter != "All":
-                filtered_ingredients = filtered_ingredients[filtered_ingredients["manufacturer"] == manufacturer_filter]
-            
-            if low_stock_only:
-                if "low_stock_threshold" in filtered_ingredients.columns:
-                    filtered_ingredients = filtered_ingredients[
-                        filtered_ingredients["stock"] < filtered_ingredients["low_stock_threshold"]
-                    ]
-                else:
-                    filtered_ingredients = filtered_ingredients[filtered_ingredients["stock"] < 10]
-            
-            # Estatísticas rápidas
-            col_stat1, col_stat2, col_stat3, col_stat4 = st.columns(4)
-            with col_stat1:
-                total_items = len(filtered_ingredients)
-                st.metric("Total Items", total_items)
-            with col_stat2:
-                total_stock_value = (filtered_ingredients["stock"] * filtered_ingredients.get("effective_unit_cost", filtered_ingredients["unit_cost"])).sum()
-                st.metric("Total Stock Value", f"${total_stock_value:,.2f}")
-            with col_stat3:
-                low_stock_count = len(filtered_ingredients[
-                    filtered_ingredients["stock"] < filtered_ingredients["low_stock_threshold"]
-                ]) if "low_stock_threshold" in filtered_ingredients.columns else 0
-                st.metric("Low Stock Items", low_stock_count)
-            with col_stat4:
-                avg_stock_value = total_stock_value / total_items if total_items > 0 else 0
-                st.metric("Avg. Value per Item", f"${avg_stock_value:,.2f}")
-            
-            # Tabela de estoque
-            st.markdown("---")
-            st.subheader("Stock Details")
-            
-            # Preparar dados para exibição
-            display_df = filtered_ingredients.copy()
-            
-            # Add coluna de status
-            def get_stock_status(stock, threshold):
-                if stock <= 0:
-                    return "❌ Out of Stock"
-                elif stock < threshold * 0.3:
-                    return "⚠️ Very Low"
-                elif stock < threshold * 0.5:
-                    return "⚠️ Low"
-                elif stock < threshold:
-                    return "📉 Below Threshold"
-                else:
-                    return "✅ Good"
-            
-            if "low_stock_threshold" in display_df.columns:
-                display_df["Status"] = display_df.apply(
-                    lambda row: get_stock_status(row["stock"], row["low_stock_threshold"]), 
-                    axis=1
-                )
-            
-            # Add valor total
-            # Total value uses the effective unit cost (manual override if set)
-            if 'effective_unit_cost' not in display_df.columns:
-                try:
-                    display_df['effective_unit_cost'] = display_df.apply(_ingredient_effective_unit_cost, axis=1)
-                except Exception:
-                    display_df['effective_unit_cost'] = display_df.get('unit_cost', 0)
-            display_df["Total Value"] = display_df["stock"] * display_df['effective_unit_cost']
-            
-            # Selecionar colunas para exibição
-            display_cols = ["name", "manufacturer", "category", "stock", "unit", 
-                          "unit_cost", "Total Value"]
-            if "low_stock_threshold" in display_df.columns:
-                display_cols.insert(5, "low_stock_threshold")
-            if "Status" in display_df.columns:
-                display_cols.append("Status")
-            
-            # Renomear colunas
-            column_mapping = {
-                "name": "Ingredient",
-                "manufacturer": "Manufacturer",
-                "category": "Category",
-                "stock": "Current Stock",
-                "unit": "Unit",
-                "unit_cost": "Calculated Unit Cost",
-                "effective_unit_cost": "Effective Unit Cost",
-                "low_stock_threshold": "Low Stock Threshold",
-                "Total Value": "Total Value",
-                "Status": "Status"
-            }
-            
-            display_df = display_df[display_cols].rename(columns=column_mapping)
-            
-            # Formatar valores
-            display_df["Calculated Unit Cost"] = display_df["Calculated Unit Cost"].apply(lambda x: f"${float(str(x).replace('$','') or 0):.4f}") if "Calculated Unit Cost" in display_df.columns else display_df.get("Calculated Unit Cost")
-            display_df["Effective Unit Cost"] = display_df["Effective Unit Cost"].apply(lambda x: f"${float(str(x).replace('$','') or 0):.4f}") if "Effective Unit Cost" in display_df.columns else display_df.get("Effective Unit Cost")
-            display_df["Total Value"] = display_df["Total Value"].apply(lambda x: f"${x:.2f}")
-            
-            st.dataframe(
-                display_df,
-                use_container_width=True,
-                height=400
-            )
-            
-            # Export dados
-            csv = display_df.to_csv(index=False).encode('utf-8')
-            st.download_button(
-                label="📥 Export Stock Date (CSV)",
-                data=csv,
-                file_name="ingredient_stock.csv",
-                mime="text/csv",
-                key="export_stock_csv"
-            )
-            
-            # Gráfico de estoque por categoria
-            st.markdown("---")
-            st.subheader("📊 Stock Distribution by Category")
-            
-            if len(filtered_ingredients) > 0:
-                category_stock = filtered_ingredients.groupby("category").agg({
-                    "stock": "sum",
-                    "name": "count"
-                }).reset_index()
-                category_stock.columns = ["Category", "Total Stock", "Item Count"]
-                
-                fig1 = make_subplots(rows=1, cols=2, subplot_titles=("Total Stock by Category", "Number of Items by Category"))
-                
-                fig1.add_trace(
-                    go.Bar(
-                        x=category_stock["Category"],
-                        y=category_stock["Total Stock"],
-                        name="Total Stock",
-                        marker_color="#4caf50"
-                    ),
-                    row=1, col=1
-                )
-                
-                fig1.add_trace(
-                    go.Bar(
-                        x=category_stock["Category"],
-                        y=category_stock["Item Count"],
-                        name="Item Count",
-                        marker_color="#2196f3"
-                    ),
-                    row=1, col=2
-                )
-                
-                fig1.update_layout(height=400, showlegend=False)
-                st.plotly_chart(fig1, use_container_width=True)
-            
-        else:
-            st.info("No ingredients registered yet. Use the 'Add/Edit Ingredients' tab to add new ingredients.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_add:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("➕ Add/Edit Ingredients")
-        
-        action = st.radio(
-            "Select Action",
-            ["Add New Ingredient", "Edit Existing Ingredient"],
-            horizontal=True,
-            key="ing_action"
-        )
-        
-
-        if action == "Add New Ingredient":
-            # Supplier selection is managed OUTSIDE the ingredient form
-            # (Streamlit forbids st.button inside st.form)
-            suppliers_df = data.get("suppliers", pd.DataFrame())
-            supplier_options = (
-                suppliers_df["name"].dropna().astype(str).tolist() if not suppliers_df.empty else []
-            )
-
-            selected_supplier = st.selectbox(
-                "Supplier*",
-                ["Select Supplier"] + supplier_options,
-                key="new_ing_supplier_select",
-            )
-
-            if st.button("➕ Add new supplier", key="new_ing_add_supplier_btn", use_container_width=True):
-                st.session_state["new_ing_show_add_supplier"] = True
-
-            if st.session_state.get("new_ing_show_add_supplier"):
-                st.markdown("**Add new supplier**")
-                with st.form("new_ing_add_supplier_form", clear_on_submit=True):
-                    sup_name = st.text_input("Supplier Name*", key="new_ing_new_sup_name")
-                    contact_person = st.text_input("Contact Person", key="new_ing_new_sup_contact")
-                    email = st.text_input("Email", key="new_ing_new_sup_email")
-                    phone = st.text_input("Phone", key="new_ing_new_sup_phone")
-                    notes_sup = st.text_area("Notes", key="new_ing_new_sup_notes")
-                    col_a, col_b = st.columns(2)
-                    with col_a:
-                        submitted_sup = st.form_submit_button(
-                            "Save supplier", type="primary", use_container_width=True
-                        )
-                    with col_b:
-                        cancelled_sup = st.form_submit_button("Cancel", use_container_width=True)
-
-                if submitted_sup:
-                    if not sup_name:
-                        st.error("Supplier name is required!")
-                    else:
-                        # Avoid duplicates (case-insensitive)
-                        if (
-                            not suppliers_df.empty
-                            and (suppliers_df["name"].astype(str).str.lower() == str(sup_name).lower()).any()
-                        ):
-                            canonical = suppliers_df.loc[
-                                suppliers_df["name"].astype(str).str.lower() == str(sup_name).lower(),
-                                "name",
-                            ].iloc[0]
-                            st.session_state["new_ing_supplier_select"] = str(canonical)
-                        else:
-                            insert_data(
-                                "suppliers",
-                                {
-                                    "name": sup_name,
-                                    "contact_person": contact_person,
-                                    "email": email,
-                                    "phone": phone,
-                                    "notes": notes_sup,
-                                },
-                            )
-                            st.session_state["new_ing_supplier_select"] = str(sup_name)
-
-                        st.session_state["new_ing_show_add_supplier"] = False
-                        data = get_all_data()
-                        st.success(f"✅ Supplier '{sup_name}' added!")
-                        st.rerun()
-
-                if cancelled_sup:
-                    st.session_state["new_ing_show_add_supplier"] = False
-                    st.rerun()
-
-
-
-            # Ingredient details form (ONLY st.form_submit_button inside)
-            with st.form("add_ingredient_form", clear_on_submit=True):
-                col_form1, col_form2 = st.columns(2)
-
-                with col_form1:
-                    ing_name = st.text_input("Ingredient Name*", key="new_ing_name")
-                    manufacturer = st.text_input("Manufacturer", key="new_ing_manufacturer")
-
-                    category_options = [
-                        "Fermentable",
-                        "Hops",
-                        "Yeast",
-                        "Packaging",
-                        "Process",
-                        "Spice",
-                        "Fruit",
-                        "Other",
-                    ]
-                    category = st.selectbox("Category*", category_options, key="new_ing_category")
-
-                    unit_options = ["kg", "g", "lb", "oz", "L", "mL", "pkg", "unit"]
-                    unit = st.selectbox("Unit*", unit_options, key="new_ing_unit")
-
-                    stock = st.number_input(
-                        "Initial Stock*", min_value=0.0, value=0.0, step=0.1, key="new_ing_stock"
-                    )
-
-                    opening_stock = st.checkbox(
-                        "Opening stock (I already have this item in inventory)",
-                        value=False,
-                        help="Enable this if you're registering an ingredient that is already in stock and you want to set an initial unit cost baseline before the first purchase entry.",
-                        key="new_ing_opening_stock",
-                    )
-
-                    opening_unit_cost = st.number_input(
-                        "Unit cost for opening stock",
-                        min_value=0.0,
-                        value=0.0,
-                        step=0.01,
-                        help="Only used if Opening stock is checked. Cost per unit (same unit as the ingredient unit).",
-                        key="new_ing_opening_unit_cost",
-                    )
-
-                with col_form2:
-                    low_stock_threshold = st.number_input(
-                        "Low Stock Threshold*",
-                        min_value=0.0,
-                        value=10.0,
-                        step=0.1,
-                        key="new_ing_threshold",
-                    )
-
-
-                # Additional fields (inside the form, outside columns)
-                alpha_acid = st.number_input(
-                    "Alpha Acid % (for hops)",
-                    min_value=0.0,
-                    max_value=100.0,
-                    value=0.0,
-                    step=0.1,
-                    key="new_ing_alpha",
-                )
-                lot_number = st.text_input("Lot/Batch Number", key="new_ing_lot")
-                expiry_date = st.date_input("Expiry Date (optional)", key="new_ing_expiry")
-                notes = st.text_area("Notes", key="new_ing_notes")
-
-                submitted = st.form_submit_button(
-                    "➕ Add Ingredient", type="primary", use_container_width=True
-                )
-
-                if submitted:
-                    if not ing_name or (selected_supplier == "Select Supplier"):
-                        st.error("Ingredient name and supplier are required!")
-                    else:
-                        # Resolve supplier_id from suppliers table (best effort)
-                        suppliers_df2 = data.get("suppliers", pd.DataFrame())
-                        sid = None
-                        if (
-                            not suppliers_df2.empty
-                            and selected_supplier
-                            and selected_supplier != "Select Supplier"
-                        ):
-                            id_col = (
-                                "id_supplier"
-                                if "id_supplier" in suppliers_df2.columns
-                                else ("id" if "id" in suppliers_df2.columns else None)
-                            )
-                            if id_col:
-                                try:
-                                    sid = int(
-                                        suppliers_df2.loc[
-                                            suppliers_df2["name"].astype(str) == str(selected_supplier),
-                                            id_col,
-                                        ].iloc[0]
-                                    )
-                                except Exception:
-                                    sid = None
-
-                        new_ingredient = {
-                            "name": ing_name,
-                            "manufacturer": manufacturer,
-                            "category": category,
-                            "unit": unit,
-                            "stock": stock,
-                            # Prices/costs are calculated from Purchases (incl. freight allocation).
-                            # If user is setting opening stock, allow an initial cost baseline.
-                            "unit_cost": float(opening_unit_cost) if opening_stock else 0.0,
-                            "cost_per_unit": float(opening_unit_cost) if opening_stock else 0.0,
-                            "use_manual_cost": 0,
-                            "unit_cost_manual": None,
-                            "manual_cost_notes": None,
-                            "manual_cost_updated": None,
-                            "low_stock_threshold": low_stock_threshold,
-                            "alpha_acid": alpha_acid if category == "Hops" else 0.0,
-                            "lot_number": lot_number,
-                            "expiry_date": expiry_date if expiry_date else None,
-                            "supplier_id": sid,
-                            "supplier_name": None
-                            if selected_supplier == "Select Supplier"
-                            else str(selected_supplier),
-                            "supplier": None
-                            if selected_supplier == "Select Supplier"
-                            else str(selected_supplier),
-                            "notes": notes,
-                        }
-
-                        inserted_id = insert_data("ingredients", new_ingredient)
-
-                        # Log opening stock as a stock movement (so Stock History is complete)
-                        try:
-                            if float(opening_stock or 0) > 0:
-                                log_stock_movement(
-                                    ingredient_name=str(ing_name),
-                                    delta_qty=float(opening_stock),
-                                    unit=str(unit),
-                                    reason="Opening Stock",
-                                    source="Opening Balance",
-                                    destination="Inventory",
-                                    ref_table="ingredients",
-                                    ref_id=int(inserted_id) if inserted_id is not None else None,
-                                    notes="Initial stock when ingredient was created",
-                                )
-                        except Exception:
-                            pass
-
-                        # If this ingredient is being registered with opening stock, persist the initial unit cost baseline.
-                        # Some deployments have DB defaults/triggers that can overwrite inserted values; this explicit update
-                        # ensures the cost is reflected immediately in the stock view.
-                        if opening_stock and float(opening_unit_cost or 0.0) > 0:
-                            c0 = float(opening_unit_cost)
-                            # Use raw SQL updates to avoid any stale cached-schema filtering.
-                            try:
-                                execute_query(
-                                    "UPDATE ingredients SET unit_cost = :c, last_updated = CURRENT_TIMESTAMP WHERE name = :n",
-                                    {"c": c0, "n": ing_name},
-                                )
-                            except Exception:
-                                pass
-                            # Best-effort: keep legacy alias in sync if present
-                            try:
-                                execute_query(
-                                    "UPDATE ingredients SET cost_per_unit = :c WHERE name = :n",
-                                    {"c": c0, "n": ing_name},
-                                )
-                            except Exception:
-                                pass
-
-                        data = get_all_data()
-                        st.success(f"✅ Ingredient '{ing_name}' added successfully!")
-                        st.rerun()
-        
-        else:  # Edit Existing Ingredient
-            ingredients_df = data.get("ingredients", pd.DataFrame())
-            if not ingredients_df.empty:
-                ing_label_map = _ingredient_name_label_map(ingredients_df)
-                ingredient_options = ingredients_df["name"].tolist()
-                selected_ingredient = st.selectbox(
-                    "Select Ingredient to Edit",
-                    ingredient_options,
-                    format_func=lambda x: ing_label_map.get(str(x), str(x)),
-                    key="edit_ing_select"
-                )
-                
-                if selected_ingredient:
-                    # Obter dados atuais
-                    ing_data = ingredients_df[ingredients_df["name"] == selected_ingredient].iloc[0]
-                    
-
-                    # Primary key column (supports legacy schemas)
-                    ing_pk_col = _col(ingredients_df, 'id_ingredient', 'id')
-                    ing_pk_val = ing_data.get(ing_pk_col) if ing_pk_col else None
-                    col_edit1, col_edit2 = st.columns(2)
-                    
-                    with col_edit1:
-                        new_name = st.text_input("Ingredient Name", value=ing_data["name"], key="edit_ing_name")
-                        new_manufacturer = st.text_input("Manufacturer", value=ing_data.get("manufacturer", ""), key="edit_ing_manufacturer")
-                        
-                        category_options = [
-                            "Grain", "Malt Extract", "Hops", "Yeast", "Sugar", 
-                            "Water Treatment", "Spices", "Fruits", "Other"
-                        ]
-                        current_category = ing_data.get("category", "Grain")
-                        new_category = st.selectbox("Category", category_options, 
-                                                  index=category_options.index(current_category) if current_category in category_options else 0,
-                                                  key="edit_ing_category")
-                        
-                        unit_options = ["kg", "g", "lb", "oz", "L", "mL", "pkg", "unit"]
-                        current_unit = ing_data.get("unit", "kg")
-                        new_unit = st.selectbox("Unit", unit_options, 
-                                              index=unit_options.index(current_unit) if current_unit in unit_options else 0,
-                                              key="edit_ing_unit")
-                        
-                        new_stock = st.number_input("Current Stock", 
-                                                  value=float(ing_data.get("stock", 0)), 
-                                                  min_value=0.0, step=0.1, key="edit_ing_stock")
-                    
-                    with col_edit2:
-                        # Unit cost is calculated from Purchases (incl. freight allocation)
-                        current_cost = float(ing_data.get("unit_cost", 0) or 0)
-                        st.metric("Current Unit Cost (calculated)", f"${current_cost:,.4f}")
-
-
-                        # Manual cost override (useful to correct historical wrong costs)
-                        try:
-                            use_manual0 = int(float(ing_data.get("use_manual_cost", 0) or 0))
-                        except Exception:
-                            use_manual0 = 0
-                        try:
-                            manual_cost0 = float(ing_data.get("unit_cost_manual", 0) or 0)
-                        except Exception:
-                            manual_cost0 = 0.0
-                        manual_note0 = str(ing_data.get("manual_cost_notes", "") or "")
-
-                        use_manual_new = st.checkbox(
-                            "Use manual unit cost override",
-                            value=bool(use_manual0),
-                            key="edit_ing_use_manual_cost",
-                            help="If enabled, this value will be used for recipe costing and stock valuation. Purchases will still update the calculated cost in the background.",
-                        )
-
-                        if use_manual_new:
-                            default_cost = manual_cost0 if manual_cost0 > 0 else current_cost
-                            manual_cost_new = st.number_input(
-                                "Manual unit cost",
-                                min_value=0.0,
-                                value=float(default_cost),
-                                step=0.01,
-                                format="%.4f",
-                                key="edit_ing_manual_cost",
-                            )
-                            manual_note_new = st.text_input(
-                                "Manual cost note (optional)",
-                                value=manual_note0,
-                                key="edit_ing_manual_note",
-                            )
-                        else:
-                            manual_cost_new = 0.0
-                            manual_note_new = manual_note0
-
-                        eff_cost_preview = float(manual_cost_new) if (use_manual_new and float(manual_cost_new or 0) > 0) else float(current_cost or 0)
-                        st.caption(f"Effective unit cost used in calculations: **${eff_cost_preview:,.4f}**")
-
-                        # Supplier relationship
-                        suppliers_df = data.get("suppliers", pd.DataFrame())
-                        supplier_options = suppliers_df["name"].dropna().astype(str).tolist() if not suppliers_df.empty else []
-                        current_supplier = str(ing_data.get("supplier_name") or ing_data.get("supplier") or "")
-                        sup_choices = ["Select Supplier"] + supplier_options
-                        sup_index = sup_choices.index(current_supplier) if current_supplier in sup_choices else 0
-                        new_supplier = st.selectbox("Supplier", sup_choices, index=sup_index, key="edit_ing_supplier")
-
-                        new_threshold = st.number_input(
-                            "Low Stock Threshold",
-                            value=float(ing_data.get("low_stock_threshold", 10) or 0),
-                            min_value=0.0,
-                            step=0.1,
-                            key="edit_ing_threshold",
-                        )
-
-                        # Campos específicos para lúpulo
-                        if new_category == "Hops":
-                            new_alpha = st.number_input("Alpha Acid %", 
-                                                       value=float(ing_data.get("alpha_acid", 0)), 
-                                                       min_value=0.0, max_value=100.0, step=0.1, key="edit_ing_alpha")
-                        else:
-                            new_alpha = ing_data.get("alpha_acid", 0)
-                        
-                        new_lot = st.text_input("Lot/Batch Number", value=ing_data.get("lot_number", ""), key="edit_ing_lot")
-                        
-                        # Date de validade
-                        expiry = ing_data.get("expiry_date")
-                        if pd.notna(expiry):
-                            new_expiry = st.date_input("Expiry Date", value=pd.to_datetime(expiry).date(), key="edit_ing_expiry")
-                        else:
-                            new_expiry = st.date_input("Expiry Date (optional)", key="edit_ing_expiry_none")
-                    
-                    new_notes = st.text_area("Notes", value=ing_data.get("notes", ""), key="edit_ing_notes")
-                    
-                    col_btn1, col_btn2, col_btn3 = st.columns(3)
-                    with col_btn1:
-                        if st.button("💾 Save Changes", use_container_width=True, key="save_ing_btn"):
-                            # Atualizar dados
-                            # Resolve supplier_id (best effort)
-                            suppliers_df_edit = data.get("suppliers", pd.DataFrame())
-                            new_supplier_id = None
-                            if not suppliers_df_edit.empty and new_supplier and new_supplier != "Select Supplier":
-                                id_col = "id_supplier" if "id_supplier" in suppliers_df_edit.columns else ("id" if "id" in suppliers_df_edit.columns else None)
-                                if id_col:
-                                    try:
-                                        new_supplier_id = int(
-                                            suppliers_df_edit.loc[
-                                                suppliers_df_edit["name"].astype(str) == str(new_supplier),
-                                                id_col,
-                                            ].iloc[0]
-                                        )
-                                    except Exception:
-                                        new_supplier_id = None
-
-                            updates = {
-                                "name": new_name,
-                                "manufacturer": new_manufacturer,
-                                "category": new_category,
-                                "unit": new_unit,
-                                "stock": new_stock,
-                                "supplier_id": new_supplier_id,
-                                "supplier_name": None if new_supplier == "Select Supplier" else str(new_supplier),
-                                "supplier": None if new_supplier == "Select Supplier" else str(new_supplier),
-                                "low_stock_threshold": new_threshold,
-                                "use_manual_cost": 1 if bool(use_manual_new) else 0,
-                                "unit_cost_manual": float(manual_cost_new) if bool(use_manual_new) and float(manual_cost_new or 0) > 0 else None,
-                                "manual_cost_notes": str(manual_note_new).strip() if bool(use_manual_new) and str(manual_note_new).strip() else None,
-                                "manual_cost_updated": pd.Timestamp.utcnow() if bool(use_manual_new) else None,
-                                "alpha_acid": new_alpha,
-                                "lot_number": new_lot,
-                                "notes": new_notes
-                            }
-                            
-                            if 'new_expiry' in locals():
-                                updates["expiry_date"] = new_expiry if new_expiry else None
-                            
-                            # Log stock delta if user changed stock manually
-                            try:
-                                old_stock_val = float(ing_data.get("stock", 0) or 0)
-                                delta_stock = float(new_stock) - old_stock_val
-                                if abs(delta_stock) > 1e-12:
-                                    log_stock_movement(
-                                        ingredient_name=str(new_name),
-                                        delta_qty=float(delta_stock),
-                                        unit=str(new_unit),
-                                        reason="Manual Stock Edit",
-                                        source="Manual" if delta_stock > 0 else "Inventory",
-                                        destination="Inventory" if delta_stock > 0 else "Manual",
-                                        ref_table="ingredients",
-                                        ref_id=int(ing_pk_val or 0),
-                                        notes="Edited stock in Ingredients tab",
-                                    )
-                            except Exception:
-                                pass
-
-                            update_data("ingredients", updates, f"{ing_pk_col} = :id" if ing_pk_col else "id_ingredient = :id", {"id": ing_pk_val})
-                            data = get_all_data()
-                            st.success(f"✅ Ingredient '{new_name}' updated successfully!")
-                            st.rerun()
-                    
-                    with col_btn2:
-                        if st.button("🗑️ Delete Ingredient", use_container_width=True, type="secondary", key="delete_ing_btn"):
-                            # Verificar se o ingrediente está em uso em receitas
-                            in_use = check_ingredient_usage(ing_pk_val)
-                            
-                            if in_use:
-                                st.error("Cannot delete ingredient that is used in recipes! Remove it from recipes first.")
-                            else:
-                                st.session_state.delete_confirmation = {"type": "ingredient", "id": ing_pk_val, "name": selected_ingredient}
-                                st.rerun()
-                    
-                    with col_btn3:
-                        if st.button("🔄 Reset Stock", use_container_width=True, key="reset_stock_btn"):
-                            # Apenas resetar o estoque para 0
-                            try:
-                                old_stock_val = float(ing_data.get("stock", 0) or 0)
-                                if old_stock_val != 0:
-                                    log_stock_movement(
-                                        ingredient_name=str(selected_ingredient),
-                                        delta_qty=-float(old_stock_val),
-                                        unit=str(ing_data.get("unit") or ""),
-                                        reason="Reset Stock",
-                                        source="Inventory",
-                                        destination="Manual",
-                                        ref_table="ingredients",
-                                        ref_id=int(ing_pk_val or 0),
-                                        notes="Reset stock to 0 in Ingredients tab",
-                                    )
-                            except Exception:
-                                pass
-                            update_data("ingredients", {"stock": 0}, f"{ing_pk_col} = :id" if ing_pk_col else "id_ingredient = :id", {"id": ing_pk_val})
-                            data = get_all_data()
-                            st.warning(f"⚠️ Stock for '{selected_ingredient}' reset to 0!")
-                            st.rerun()
-            else:
-                st.info("No ingredients available to edit.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_categories:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📊 Categories & Analytics")
-        
-        ingredients_df = data.get("ingredients", pd.DataFrame())
-        if not ingredients_df.empty:
-            # Ensure required columns exist and compute effective cost/value before aggregations
-            ingredients_df = ingredients_df.copy()
-            if "category" not in ingredients_df.columns:
-                ingredients_df["category"] = "Uncategorized"
-
-            # Unit cost used everywhere (manual override > calculated)
-            try:
-                ingredients_df["effective_unit_cost"] = ingredients_df.apply(_ingredient_effective_unit_cost, axis=1)
-            except Exception:
-                # Fallback if something goes sideways (should be rare)
-                base = ingredients_df["unit_cost"] if "unit_cost" in ingredients_df.columns else (
-                    ingredients_df["cost_per_unit"] if "cost_per_unit" in ingredients_df.columns else 0.0
-                )
-                ingredients_df["effective_unit_cost"] = base
-
-            ingredients_df["effective_unit_cost"] = pd.to_numeric(ingredients_df["effective_unit_cost"], errors="coerce").fillna(0.0)
-            ingredients_df["stock"] = pd.to_numeric(ingredients_df.get("stock", 0.0), errors="coerce").fillna(0.0)
-            ingredients_df["total_value"] = ingredients_df["stock"] * ingredients_df["effective_unit_cost"]
-
-            # Análise por categoria (safe even if a column was missing before)
-            category_analysis = (
-                ingredients_df.groupby("category", dropna=False)
-                .agg(
-                    **{
-                        "Item Count": ("name", "count"),
-                        "Total Stock": ("stock", "sum"),
-                        "Avg Unit Cost": ("effective_unit_cost", "mean"),
-                        "Total Value": ("total_value", "sum"),
-                    }
-                )
-                .reset_index()
-                .rename(columns={"category": "Category"})
-            )
-
-            # Formatar
-            category_analysis["Avg Unit Cost"] = category_analysis["Avg Unit Cost"].round(2)
-            category_analysis["Total Value"] = category_analysis["Total Value"].round(2)
-            col_cat1, col_cat2 = st.columns(2)
-            
-            with col_cat1:
-                st.subheader("📈 Category Overview")
-                st.dataframe(
-                    category_analysis.sort_values("Total Value", ascending=False),
-                    use_container_width=True
-                )
-            
-            with col_cat2:
-                st.subheader("💰 Value Distribution")
-                
-                fig2 = go.Figure(data=[go.Pie(
-                    labels=category_analysis["Category"],
-                    values=category_analysis["Total Value"],
-                    hole=0.3,
-                    textinfo='label+percent'
-                )])
-                
-                fig2.update_layout(height=400)
-                st.plotly_chart(fig2, use_container_width=True)
-            
-            # Análise de custos
-            st.markdown("---")
-            st.subheader("💵 Cost Analysis")
-            
-            # Top 10 ingredientes mais valiosos
-            ingredients_df["effective_unit_cost"] = ingredients_df.apply(_ingredient_effective_unit_cost, axis=1)
-            ingredients_df["total_value"] = ingredients_df["stock"] * ingredients_df["effective_unit_cost"]
-            top_valuable = ingredients_df.nlargest(10, "total_value")
-            
-            fig3 = go.Figure(data=[
-                go.Bar(
-                    x=top_valuable["name"],
-                    y=top_valuable["total_value"],
-                    marker_color="#ff6b6b",
-                    text=top_valuable["total_value"].round(2),
-                    textposition='auto'
-                )
-            ])
-            
-            fig3.update_layout(
-                title="Top 10 Most Valuable Ingredients (by stock value)",
-                xaxis_title="Ingredient",
-                yaxis_title="Total Value ($)",
-                height=400
-            )
-            
-            st.plotly_chart(fig3, use_container_width=True)
-            
-            # Análise de fornecedores
-            st.markdown("---")
-            st.subheader("🏭 Manufacturer Analysis")
-            
-            if "manufacturer" in ingredients_df.columns:
-                manufacturer_analysis = ingredients_df.groupby("manufacturer").agg({
-                    "name": "count",
-                    "total_value": "sum"
-                }).reset_index()
-                
-                manufacturer_analysis.columns = ["Manufacturer", "Item Count", "Total Value"]
-                manufacturer_analysis = manufacturer_analysis.sort_values("Total Value", ascending=False)
-                
-                st.dataframe(
-                    manufacturer_analysis,
-                    use_container_width=True
-                )
-        
-        else:
-            st.info("Add ingredients to see category analytics.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_history:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📜 Stock Movement History")
-
-        movements_df = data.get("stock_movements", pd.DataFrame())
-
-        if movements_df is None or movements_df.empty:
-            st.info("No stock movements logged yet. Movements will appear here after Purchases, Brews, Dry Hops, Kegging, manual stock edits, etc.")
-            # Legacy fallback: show purchases if available
-            purchases_df = data.get("purchases", pd.DataFrame())
-            if purchases_df is not None and not purchases_df.empty:
-                st.caption("Legacy purchases table (fallback):")
-                st.dataframe(purchases_df.sort_values(by=purchases_df.columns[0], ascending=False), use_container_width=True)
-        else:
-            # Normalize columns
-            dcol = _col(movements_df, "movement_date", "date", "created_date")
-            ingcol = _col(movements_df, "ingredient_name", "ingredient")
-            dircol = _col(movements_df, "direction", "type", "in_out")
-            qtycol = _col(movements_df, "delta_qty", "qty", "quantity", "delta")
-            unitcol = _col(movements_df, "unit")
-            reasoncol = _col(movements_df, "reason")
-            srccol = _col(movements_df, "source", "from_location", "from")
-            dstcol = _col(movements_df, "destination", "to_location", "to")
-            batchcol = _col(movements_df, "batch_id")
-            orderncol = _col(movements_df, "order_number", "order_no")
-            bycol = _col(movements_df, "created_by", "recorded_by", "user")
-            notescol = _col(movements_df, "notes")
-
-            dfh = movements_df.copy()
-
-            # Parse date for sorting/filtering
-            if dcol and dcol in dfh.columns:
-                dfh[dcol] = pd.to_datetime(dfh[dcol], errors="coerce")
-
-            with st.expander("Filters", expanded=False):
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    ing_opts = sorted(dfh[ingcol].dropna().astype(str).unique().tolist()) if ingcol else []
-                    sel_ings = st.multiselect("Ingredient", ing_opts, default=[], key="stock_hist_filter_ing")
-                with c2:
-                    dir_opts = ["All", "IN", "OUT"]
-                    sel_dir = st.selectbox("Direction", dir_opts, index=0, key="stock_hist_filter_dir")
-                with c3:
-                    if dcol and dfh[dcol].notna().any():
-                        min_d = dfh[dcol].min().date()
-                        max_d = dfh[dcol].max().date()
-                    else:
-                        min_d = date.today() - timedelta(days=30)
-                        max_d = date.today()
-                    dr = st.date_input("Date range", value=(min_d, max_d), key="stock_hist_filter_dates")
-
-            # Apply filters
-            if sel_ings and ingcol:
-                dfh = dfh[dfh[ingcol].astype(str).isin([str(x) for x in sel_ings])]
-
-            if sel_dir != "All" and dircol:
-                dfh = dfh[dfh[dircol].astype(str).str.upper() == sel_dir]
-
-            try:
-                if dcol and isinstance(dr, (tuple, list)) and len(dr) == 2:
-                    d0, d1 = dr
-                    dfh = dfh[(dfh[dcol] >= pd.Timestamp(d0)) & (dfh[dcol] <= pd.Timestamp(d1) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))]
-            except Exception:
-                pass
-
-
-            # --- Admin tools: manual ADJUSTMENT + delete movement ---
-            idcol = _col(dfh, "id_stock_move", "id", "id_movement")
-
-            if can_write():
-                with st.expander("🧾 Manual stock movement: ADJUSTMENT (IN/OUT)", expanded=False):
-                    ingredients_df2 = data.get("ingredients", pd.DataFrame())
-                    ncol2 = _col(ingredients_df2, "name") if ingredients_df2 is not None else None
-                    if ingredients_df2 is None or ingredients_df2.empty or not ncol2:
-                        st.info("No ingredients found.")
-                    else:
-                        ing_label_map2 = _ingredient_name_label_map(ingredients_df2)
-                        ing_list = ingredients_df2[ncol2].dropna().astype(str).tolist()
-
-                        with st.form("stock_manual_adjustment_form", clear_on_submit=True):
-                            c1a, c2a, c3a = st.columns(3)
-                            with c1a:
-                                sel_ing = st.selectbox(
-                                    "Ingredient",
-                                    ing_list,
-                                    format_func=lambda x: ing_label_map2.get(str(x), str(x)),
-                                )
-                            with c2a:
-                                direction_adj = st.selectbox("Direction", ["IN", "OUT"], index=0)
-                            with c3a:
-                                qty_adj = st.number_input(
-                                    "Quantity",
-                                    min_value=0.0,
-                                    value=0.0,
-                                    step=0.1,
-                                    format="%.3f",
-                                )
-                            d_adj = st.date_input("Date", date.today())
-                            notes_adj = st.text_area("Notes", height=80)
-                            submit_adj = st.form_submit_button(
-                                "Record ADJUSTMENT", type="primary", use_container_width=True
-                            )
-
-                        if submit_adj:
-                            require_admin_action()
-                            if (not sel_ing) or (float(qty_adj or 0) <= 0):
-                                st.error("Select an ingredient and set a quantity > 0.")
-                            else:
-                                delta = float(qty_adj) if direction_adj == "IN" else -float(qty_adj)
-                                src = "ADJUSTMENT" if delta > 0 else "Inventory"
-                                dst = "Inventory" if delta > 0 else "ADJUSTMENT"
-                                adjust_stock_for_ingredient(
-                                    get_all_data(),
-                                    str(sel_ing),
-                                    float(delta),
-                                    reason="ADJUSTMENT",
-                                    source=src,
-                                    destination=dst,
-                                    ref_table="manual",
-                                    notes=str(notes_adj or ""),
-                                    movement_date=pd.Timestamp(d_adj),
-                                )
-                                st.success("✅ ADJUSTMENT recorded.")
-                                st.rerun()
-
-                with st.expander("🗑️ Delete a stock movement (admin)", expanded=False):
-                    if not idcol or idcol not in dfh.columns:
-                        st.warning(
-                            "This stock_movements table has no id column loaded, so delete-by-id is unavailable."
-                        )
-                    else:
-                        # Use the currently filtered view (max 500 rows)
-                        try:
-                            pick = dfh.copy()
-                            if dcol and dcol in pick.columns:
-                                pick = pick.sort_values(by=dcol, ascending=False)
-                            pick = pick.head(500)
-                        except Exception:
-                            pick = dfh.head(500)
-
-                        recs = pick.to_dict("records")
-
-                        def _mv_label(r):
-                            _id = r.get(idcol, "")
-                            _date = ""
-                            try:
-                                if dcol and r.get(dcol) is not None and str(r.get(dcol)) != "nan":
-                                    _date = str(pd.to_datetime(r.get(dcol), errors="coerce"))[:10]
-                            except Exception:
-                                _date = str(r.get(dcol) or "")[:10] if dcol else ""
-                            _ing = str(r.get(ingcol) or "")
-                            _dir = str(r.get(dircol) or "").upper()
-                            _qty = r.get(qtycol) if qtycol else ""
-                            try:
-                                _qty = f"{float(_qty):g}"
-                            except Exception:
-                                _qty = str(_qty)
-                            _unit = str(r.get(unitcol) or "")
-                            _reason = str(r.get(reasoncol) or "")
-                            return f"#{_id} • {_date} • {_ing} • {_dir} {_qty} {_unit} • {_reason}"
-
-                        sel_mv = st.selectbox(
-                            "Select movement",
-                            recs,
-                            format_func=_mv_label,
-                            key="stock_hist_delete_sel",
-                        )
-                        also_reverse = st.checkbox(
-                            "Also reverse its inventory impact",
-                            value=True,
-                            key="stock_hist_delete_reverse",
-                        )
-
-                        confirm_key = "stock_hist_delete_confirm"
-                        if st.button(
-                            "🗑️ Delete selected movement",
-                            type="secondary",
-                            use_container_width=True,
-                            key="stock_hist_delete_btn",
-                        ):
-                            st.session_state[confirm_key] = True
-
-                        if st.session_state.get(confirm_key, False):
-                            st.warning(
-                                "This will permanently delete the selected movement. "
-                                "If it came from a Purchase Order or Production event, deleting it won't delete the original transaction."
-                            )
-                            cdel1, cdel2 = st.columns(2)
-                            with cdel1:
-                                if st.button(
-                                    "✅ Yes, delete it",
-                                    type="primary",
-                                    use_container_width=True,
-                                    key="stock_hist_delete_yes",
-                                ):
-                                    require_admin_action()
-                                    mv_id = sel_mv.get(idcol)
-                                    try:
-                                        mv_id_int = int(mv_id)
-                                    except Exception:
-                                        mv_id_int = None
-
-                                    if mv_id_int is None:
-                                        st.error("Invalid movement id.")
-                                    else:
-                                        ok, msg = delete_stock_movement_fast(
-                                            mv_id_int, also_reverse_stock=bool(also_reverse)
-                                        )
-                                        if ok:
-                                            st.success("✅ " + str(msg))
-                                            st.session_state[confirm_key] = False
-                                            st.rerun()
-                                        else:
-                                            st.error(str(msg))
-                            with cdel2:
-                                if st.button(
-                                    "Cancel",
-                                    use_container_width=True,
-                                    key="stock_hist_delete_cancel",
-                                ):
-                                    st.session_state[confirm_key] = False
-                                    st.rerun()
-            else:
-                st.info("Admin edit mode required to record ADJUSTMENT or delete movements.")
-
-
-            # Display (friendly column order)
-            show_cols = []
-            for c in [dcol, ingcol, dircol, qtycol, unitcol, reasoncol, srccol, dstcol, batchcol, orderncol, bycol, notescol]:
-                if c and c in dfh.columns and c not in show_cols:
-                    show_cols.append(c)
-
-            if dcol:
-                dfh = dfh.sort_values(by=dcol, ascending=False)
-
-            st.dataframe(dfh[show_cols] if show_cols else dfh, use_container_width=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-
-# -----------------------------
-# Purchases Page
-# -----------------------------
-elif page == "Products":
-    st.title("📦 Products")
-    st.caption("Define composite products (finished goods).")
-
-    data = get_all_data()
-    recipes_df = data.get('recipes', pd.DataFrame())
-    ingredients_df = data.get('ingredients', pd.DataFrame())
-    composites_df = data.get('composite_products', pd.DataFrame())
-    composite_items_df = data.get('composite_product_items', pd.DataFrame())
-    composite_inv_df = data.get('composite_inventory', pd.DataFrame())
-
-    # Helpers
-    recipe_name_col = _col(recipes_df, 'name')
-    recipe_id_col = _col(recipes_df, 'id_recipe', 'recipe_id', 'id')
-    ing_name_col = _col(ingredients_df, 'name')
-    ing_cat_col = _col(ingredients_df, 'category')
-
-    tab_comp, tab_stock = st.tabs(["Composite Products", "Stock (Warehouses)"])
-
-    with tab_comp:
-        st.subheader("Composite Products")
-
-        if is_admin():
-            with st.form('create_composite_product', clear_on_submit=True):
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    comp_name = st.text_input("Product name", placeholder="e.g., Beer A — 30L KeyKeg")
-                    output_unit = st.text_input("Output unit", value="keg")
-                with c2:
-                    recipe_options = []
-                    if recipes_df is not None and not recipes_df.empty and recipe_name_col:
-                        recipe_options = recipes_df[recipe_name_col].astype(str).tolist()
-                    recipe_name = st.selectbox("Beer / Recipe", recipe_options, index=0 if recipe_options else None)
-                    beer_l_per_unit = st.number_input("Beer (L) per unit", min_value=0.0, value=30.0, step=1.0)
-                with c3:
-                    manual_price = st.number_input(
-                        "Unit price (optional)",
-                        min_value=0.0,
-                        value=0.0,
-                        step=0.01,
-                        format="%.2f",
-                    )
-                    price_currency = st.text_input("Currency", value="NOK")
-                    notes = st.text_area("Notes", height=90)
-
-                st.markdown("**Packaging / other components (per 1 unit)**")
-                packaging_lines = []
-                ing_options = ingredients_df[ing_name_col].astype(str).tolist() if ingredients_df is not None and not ingredients_df.empty and ing_name_col else []
-                # Optional: prioritize packaging in dropdown
-                if ing_cat_col and ingredients_df is not None and not ingredients_df.empty:
-                    pkg = ingredients_df[ingredients_df[ing_cat_col].astype(str).str.lower().str.contains('pack', na=False)]
-                    pkg_opts = pkg[ing_name_col].astype(str).tolist() if not pkg.empty else []
-                    ing_options = list(dict.fromkeys(pkg_opts + ing_options))
-
-                for i in range(5):
-                    cc1, cc2 = st.columns([3, 1])
-                    with cc1:
-                        ing = st.selectbox(f"Component {i+1}", [''] + ing_options, index=0, key=f"comp_ing_{i}")
-                    with cc2:
-                        qty = st.number_input("Qty", min_value=0.0, value=0.0, step=1.0, key=f"comp_qty_{i}")
-                    if ing and qty > 0:
-                        unit, _ = get_ingredient_unit_and_cost(data, ing)
-                        packaging_lines.append((ing, float(qty), unit or ''))
-
-                submit = st.form_submit_button("Create composite product", type='primary', use_container_width=True)
-
-            if submit:
-                require_admin_action()
-                if not comp_name.strip():
-                    st.error("Product name is required.")
-                elif not recipe_name:
-                    st.error("Please select a recipe.")
-                elif beer_l_per_unit <= 0:
-                    st.error("Beer (L) per unit must be greater than 0.")
-                else:
-                    # Resolve recipe_id
-                    rid = None
-                    if recipe_name and recipes_df is not None and not recipes_df.empty and recipe_name_col and recipe_id_col:
-                        m = recipes_df[recipes_df[recipe_name_col].astype(str) == str(recipe_name)]
-                        if not m.empty:
-                            rid = str(m.iloc[0][recipe_id_col])
-
-                    comp_id = insert_data('composite_products', {
-                        'name': comp_name.strip(),
-                        'recipe_id': rid,
-                        'recipe_name': recipe_name,
-                        'output_unit': (output_unit or 'unit').strip() or 'unit',
-                        'manual_unit_price': (float(manual_price) if float(manual_price or 0) > 0 else None),
-                        'price_currency': (price_currency or 'NOK').strip() or 'NOK',
-                        'notes': notes,
-                        'status': 'Active',
-                    })
-
-                    # Beer component
-                    insert_data('composite_product_items', {
-                        'composite_id': int(comp_id) if comp_id is not None else None,
-                        'component_type': 'Beer',
-                        'component_name': recipe_name,
-                        'quantity': float(beer_l_per_unit),
-                        'unit': 'L',
-                    })
-
-                    # Packaging components
-                    for ing, qty, unit in packaging_lines:
-                        insert_data('composite_product_items', {
-                            'composite_id': int(comp_id) if comp_id is not None else None,
-                            'component_type': 'Ingredient',
-                            'component_name': ing,
-                            # qty is already entered in the ingredient's stock unit
-                            'quantity': float(qty),
-                            'unit': unit,
-                        })
-
-                    st.success("✅ Composite product created.")
-                    st.rerun()
-
-
-        # --- Edit existing composite products (so you can add missing labels/packaging, etc.) ---
-        if is_admin() and composites_df is not None and not composites_df.empty:
-            st.markdown("### ✏️ Edit composite product")
-
-            cid_col_e = _col(composites_df, 'id_composite', 'id')
-            cname_col_e = _col(composites_df, 'name')
-            out_unit_col_e = _col(composites_df, 'output_unit')
-            notes_col_e = _col(composites_df, 'notes')
-            status_col_e = _col(composites_df, 'status')
-            rname_col_e = _col(composites_df, 'recipe_name', 'beer_recipe_name')
-            rid_col_e = _col(composites_df, 'recipe_id', 'beer_recipe_id')
-            beer_l_col_e = _col(composites_df, 'beer_liters_per_unit', 'beer_liters_per_unit_l', 'beer_l_per_unit')
-            man_price_col_e = _col(composites_df, 'manual_unit_price')
-            cur_col_e = _col(composites_df, 'price_currency')
-            keg_cost_col_e = _col(composites_df, 'kegging_unit_cost')
-            src_col_e = _col(composites_df, 'unit_price_source')
-            last_upd_col_e = _col(composites_df, 'last_unit_price_update')
-
-            comp_records_e = composites_df.to_dict('records') if composites_df is not None and not composites_df.empty else []
-
-            def _p_label_e(r):
-                return f"{str(r.get(cname_col_e) or '')} (#{r.get(cid_col_e,'')})"
-
-            sel_e = st.selectbox("Select composite product", comp_records_e, format_func=_p_label_e, key="edit_comp_select")
-
-            if sel_e and cid_col_e:
-                try:
-                    comp_id_e = int(float(sel_e.get(cid_col_e)))
-                except Exception:
-                    comp_id_e = None
-
-                if comp_id_e is not None:
-                    # Load BOM rows
-                    icid_e = _col(composite_items_df, 'composite_id')
-                    ctype_e = _col(composite_items_df, 'component_type')
-                    cnamei_e = _col(composite_items_df, 'component_name')
-                    cqty_e = _col(composite_items_df, 'quantity')
-                    cunit_e = _col(composite_items_df, 'unit')
-
-                    bom_e = (
-                        composite_items_df[composite_items_df[icid_e] == comp_id_e].copy()
-                        if composite_items_df is not None and not composite_items_df.empty and icid_e
-                        else pd.DataFrame()
-                    )
-
-                    current_name = str(sel_e.get(cname_col_e) or '')
-                    current_unit = str(sel_e.get(out_unit_col_e) or 'unit')
-                    current_notes = str(sel_e.get(notes_col_e) or '')
-                    current_status = str(sel_e.get(status_col_e) or 'Active')
-                    current_recipe_name = str(sel_e.get(rname_col_e) or '')
-
-                    try:
-                        current_manual_price = float(sel_e.get(man_price_col_e) or 0) if man_price_col_e else 0.0
-                    except Exception:
-                        current_manual_price = 0.0
-
-                    current_currency = (str(sel_e.get(cur_col_e) or 'NOK') if cur_col_e else 'NOK').strip() or 'NOK'
-
-                    try:
-                        current_kegging_cost = float(sel_e.get(keg_cost_col_e) or 0) if keg_cost_col_e else 0.0
-                    except Exception:
-                        current_kegging_cost = 0.0
-
-                    current_price_source = (str(sel_e.get(src_col_e) or 'manual') if src_col_e else 'manual').strip() or 'manual'
-                    current_last_update = sel_e.get(last_upd_col_e) if last_upd_col_e else None
-
-                    # Beer liters per unit: prefer BOM beer row; fall back to composite column if present
-                    beer_l_val = 0.0
-                    if bom_e is not None and not bom_e.empty and ctype_e and cqty_e:
-                        beer_row_e = bom_e[bom_e[ctype_e].astype(str).str.lower() == 'beer']
-                        if not beer_row_e.empty:
-                            try:
-                                beer_l_val = float(beer_row_e.iloc[0].get(cqty_e) or 0)
-                            except Exception:
-                                beer_l_val = 0.0
-                            if cnamei_e:
-                                current_recipe_name = current_recipe_name or str(beer_row_e.iloc[0].get(cnamei_e) or '')
-                    if (beer_l_val or 0) <= 0 and beer_l_col_e:
-                        try:
-                            beer_l_val = float(sel_e.get(beer_l_col_e) or 0)
-                        except Exception:
-                            beer_l_val = 0.0
-
-                    # Existing non-beer components
-                    comp_df_e = pd.DataFrame(columns=['component_type', 'component_name', 'quantity', 'unit'])
-                    if bom_e is not None and not bom_e.empty and ctype_e and cnamei_e and cqty_e:
-                        sub_e = bom_e.copy()
-                        sub_e = sub_e[sub_e[ctype_e].astype(str).str.lower() != 'beer']
-                        comp_df_e = pd.DataFrame({
-                            'component_type': sub_e[ctype_e].astype(str) if ctype_e in sub_e.columns else '',
-                            'component_name': sub_e[cnamei_e].astype(str) if cnamei_e in sub_e.columns else '',
-                            'quantity': pd.to_numeric(sub_e[cqty_e], errors='coerce').fillna(0.0) if cqty_e in sub_e.columns else 0.0,
-                            'unit': sub_e[cunit_e].astype(str) if (cunit_e and cunit_e in sub_e.columns) else '',
-                        })
-
-                    # Ingredient options (for convenience). We also include any already-saved component names
-                    # so the editor doesn't "lose" values that aren't currently in Ingredients.
-                    ing_opts_e = ingredients_df[ing_name_col].astype(str).tolist() if ingredients_df is not None and not ingredients_df.empty and ing_name_col else []
-                    try:
-                        if comp_df_e is not None and not comp_df_e.empty and 'component_name' in comp_df_e.columns:
-                            existing_names = [str(x) for x in comp_df_e['component_name'].dropna().astype(str).tolist() if str(x).strip()]
-                            # Preserve order, avoid duplicates
-                            ing_opts_e = list(dict.fromkeys(existing_names + ing_opts_e))
-                    except Exception:
-                        pass
-                    comp_type_options_e = ['Ingredient', 'Packaging', 'Label', 'Other']
-
-                    st.caption("Edite o produto e os componentes (ex.: adicionar etiquetas, caixas, etc.). Ao salvar, o BOM é regravado.")
-
-                    with st.form(f"edit_composite_form_{comp_id_e}", clear_on_submit=False):
-                        e1, e2, e3 = st.columns(3)
-                        with e1:
-                            new_name_e = st.text_input("Product name", value=current_name)
-                            new_output_unit_e = st.text_input("Output unit", value=current_unit)
-                            new_status_e = st.selectbox(
-                                "Status",
-                                ['Active', 'Inactive'],
-                                index=0 if str(current_status).strip().lower() != 'inactive' else 1
-                            )
-                        with e2:
-                            recipe_options_e = recipes_df[recipe_name_col].astype(str).tolist() if recipes_df is not None and not recipes_df.empty and recipe_name_col else []
-                            if recipe_options_e:
-                                idx_e = recipe_options_e.index(current_recipe_name) if current_recipe_name in recipe_options_e else 0
-                                new_recipe_name_e = st.selectbox("Beer / Recipe", recipe_options_e, index=idx_e)
-                            else:
-                                new_recipe_name_e = st.text_input("Beer / Recipe", value=current_recipe_name)
-                            new_beer_l_e = st.number_input("Beer (L) per unit", min_value=0.0, value=float(beer_l_val or 0.0), step=1.0)
-                        with e3:
-                            new_manual_price_e = st.number_input(
-                                "Unit price (manual)",
-                                min_value=0.0,
-                                value=float(current_manual_price or 0.0),
-                                step=0.01,
-                                format="%.2f",
-                            )
-                            new_currency_e = st.text_input("Currency", value=str(current_currency or 'NOK'))
-                            if float(current_kegging_cost or 0) > 0:
-                                msg = f"Last kegging unit cost: {float(current_kegging_cost):.2f} (source: {current_price_source})"
-                                if current_last_update is not None:
-                                    msg += f" | updated: {current_last_update}"
-                                st.caption(msg)
-                            new_notes_e = st.text_area("Notes", value=current_notes, height=90)
-
-                        st.markdown("**Components (per 1 unit)**")
-                        if comp_df_e is None or comp_df_e.empty:
-                            comp_df_e = pd.DataFrame([{'component_type': 'Packaging', 'component_name': '', 'quantity': 0.0, 'unit': ''}])
-
-                        edited_e = st.data_editor(
-                            comp_df_e,
-                            num_rows="dynamic",
-                            use_container_width=True,
-                            column_config={
-                                "component_type": st.column_config.SelectboxColumn("Type", options=comp_type_options_e),
-                                # Prefer a dropdown to avoid typos; options include existing component names
-                                # plus the full Ingredients list.
-                                "component_name": st.column_config.SelectboxColumn(
-                                    "Item",
-                                    options=[''] + (ing_opts_e or []),
-                                    required=False,
-                                ),
-                                "quantity": st.column_config.NumberColumn("Qty", min_value=0.0, step=0.1),
-                                "unit": st.column_config.TextColumn("Unit"),
-                            },
-                            key=f"edit_comp_items_{comp_id_e}",
-                        )
-
-                        save_btn_e = st.form_submit_button("Save changes", type="primary", use_container_width=True)
-
-                    if save_btn_e:
-                        require_admin_action()
-                        if not str(new_name_e or '').strip():
-                            st.error("Product name is required.")
-                        elif not str(new_recipe_name_e or '').strip():
-                            st.error("Please select a recipe.")
-                        elif float(new_beer_l_e or 0) <= 0:
-                            st.error("Beer (L) per unit must be greater than 0.")
-                        else:
-                            # Resolve recipe_id
-                            rid_e = None
-                            if recipes_df is not None and not recipes_df.empty and recipe_name_col and recipe_id_col:
-                                m_e = recipes_df[recipes_df[recipe_name_col].astype(str) == str(new_recipe_name_e)]
-                                if not m_e.empty:
-                                    rid_e = str(m_e.iloc[0][recipe_id_col])
-
-                            payload_e = {}
-                            if cname_col_e:
-                                payload_e[cname_col_e] = str(new_name_e).strip()
-                            if out_unit_col_e:
-                                payload_e[out_unit_col_e] = (str(new_output_unit_e or 'unit')).strip() or 'unit'
-                            if man_price_col_e:
-                                try:
-                                    _mp = float(new_manual_price_e or 0)
-                                except Exception:
-                                    _mp = 0.0
-                                payload_e[man_price_col_e] = (_mp if _mp > 0 else None)
-                            if cur_col_e:
-                                payload_e[cur_col_e] = (str(new_currency_e or 'NOK').strip() or 'NOK')
-                            if notes_col_e:
-                                payload_e[notes_col_e] = new_notes_e
-                            if status_col_e:
-                                payload_e[status_col_e] = new_status_e
-                            if rname_col_e:
-                                payload_e[rname_col_e] = str(new_recipe_name_e)
-                            if rid_col_e:
-                                payload_e[rid_col_e] = rid_e
-                            if beer_l_col_e:
-                                payload_e[beer_l_col_e] = float(new_beer_l_e)
-
-                            try:
-                                update_data('composite_products', payload_e, f"{cid_col_e} = :id", {'id': int(comp_id_e)})
-                            except Exception:
-                                pass
-
-                            # Rewrite BOM: delete old rows, insert beer + components
-                            try:
-                                delete_data('composite_product_items', "composite_id = :cid", {'cid': int(comp_id_e)})
-                            except Exception:
-                                try:
-                                    delete_data('composite_product_items', "composite_id = :id", {'id': int(comp_id_e)})
-                                except Exception:
-                                    pass
-
-                            insert_data('composite_product_items', {
-                                'composite_id': int(comp_id_e),
-                                'component_type': 'Beer',
-                                'component_name': str(new_recipe_name_e),
-                                'quantity': float(new_beer_l_e),
-                                'unit': 'L',
-                            })
-
-                            if edited_e is not None and not edited_e.empty:
-                                for _, rr in edited_e.iterrows():
-                                    ct = str(rr.get('component_type') or 'Ingredient').strip() or 'Ingredient'
-                                    nm = str(rr.get('component_name') or '').strip()
-                                    try:
-                                        q = float(rr.get('quantity') or 0)
-                                    except Exception:
-                                        q = 0.0
-                                    if not nm or q <= 0:
-                                        continue
-                                    u = str(rr.get('unit') or '').strip()
-                                    if not u:
-                                        u0, _ = get_ingredient_unit_and_cost(get_all_data(), nm)
-                                        u = str(u0 or '')
-                                    insert_data('composite_product_items', {
-                                        'composite_id': int(comp_id_e),
-                                        'component_type': ct,
-                                        'component_name': nm,
-                                        'quantity': float(q),
-                                        'unit': u,
-                                    })
-
-                            st.success("✅ Composite product updated.")
-                            st.rerun()
-
-        st.markdown('---')
-
-        if composites_df is None or composites_df.empty:
-            st.info("No composite products yet.")
-        else:
-            cid_col = _col(composites_df, 'id_composite', 'id')
-            cname_col = _col(composites_df, 'name')
-            out_unit_col = _col(composites_df, 'output_unit')
-            rname_col = _col(composites_df, 'recipe_name')
-
-            # Show list + BOM
-            # Precompute on-hand units per product (all warehouses)
-            on_hand_map = {}
-            try:
-                if composite_inv_df is not None and not composite_inv_df.empty and cid_col:
-                    _inv_cid = _col(composite_inv_df, 'composite_id')
-                    _inv_qty = _col(composite_inv_df, 'quantity_units')
-                    if _inv_cid and _inv_qty:
-                        tmp = composite_inv_df[[_inv_cid, _inv_qty]].copy()
-                        tmp[_inv_qty] = pd.to_numeric(tmp[_inv_qty], errors='coerce').fillna(0.0)
-                        on_hand_map = tmp.groupby(_inv_cid)[_inv_qty].sum().to_dict()
-            except Exception:
-                on_hand_map = {}
-
-            man_price_col = _col(composites_df, 'manual_unit_price')
-            keg_cost_col = _col(composites_df, 'kegging_unit_cost')
-            cur_col = _col(composites_df, 'price_currency')
-
-            for _, c in composites_df.sort_values(cid_col or composites_df.columns[0], ascending=False).iterrows():
-                with st.expander(f"{c.get(cname_col,'')}  (#{c.get(cid_col,'')})"):
-                    st.write(f"**Beer / Recipe:** {c.get(rname_col,'')}")
-                    st.write(f"**Output unit:** {c.get(out_unit_col,'unit')}")
-                    # Pricing / valuation
-                    try:
-                        _mp = float(c.get(man_price_col) or 0) if man_price_col else 0.0
-                    except Exception:
-                        _mp = 0.0
-                    try:
-                        _kc = float(c.get(keg_cost_col) or 0) if keg_cost_col else 0.0
-                    except Exception:
-                        _kc = 0.0
-                    _ccy = (str(c.get(cur_col) or 'NOK') if cur_col else 'NOK').strip() or 'NOK'
-                    eff = (_kc if _kc > 0 else _mp)
-                    st.write(f"**Unit price (manual):** {(_mp if _mp else 0):.2f} {_ccy}")
-                    if _kc > 0:
-                        st.write(f"**Unit cost (last kegging):** {_kc:.2f} {_ccy}")
-                    if eff > 0:
-                        try:
-                            _on = float(on_hand_map.get(c.get(cid_col), 0) or 0)
-                        except Exception:
-                            _on = 0.0
-                        st.write(f"**On hand (all warehouses):** {_on:g} {c.get(out_unit_col,'unit')}")
-                        st.write(f"**Stock value (using effective unit price):** {(_on * eff):.2f} {_ccy}")
-                    if composite_items_df is not None and not composite_items_df.empty and cid_col:
-                        icid = _col(composite_items_df, 'composite_id')
-                        if icid:
-                            bom = composite_items_df[composite_items_df[icid] == c.get(cid_col)]
-                            if not bom.empty:
-                                st.dataframe(bom[[col for col in bom.columns if col not in ('created_date',)]], use_container_width=True)
-
-    with tab_stock:
-        st.subheader("Finished goods stock by warehouse")
-        st.caption(
-            "Use this to register *opening stock* (products that existed before the app), make manual adjustments, "
-            "and visualize how many kegs/units you have in each deposit/warehouse."
-        )
-
-        deposits_df = data.get('deposits', pd.DataFrame())
-
-        # --- Build an aggregated view (current stock) ---
-        inv = composite_inv_df.copy() if composite_inv_df is not None else pd.DataFrame()
-        if inv is None or inv.empty:
-            st.info("No finished goods movements yet. Add an opening stock below.")
-            inv_agg = pd.DataFrame()
-        else:
-            cid = _col(inv, 'composite_id')
-            cname = _col(inv, 'composite_name')
-            wh = _col(inv, 'warehouse')
-            qty = _col(inv, 'quantity_units')
-            ucost = _col(inv, 'unit_cost')
-
-            needed = [c for c in [cid, cname, wh, qty] if c]
-            v = inv[needed + ([ucost] if ucost else [])].copy() if needed else inv.copy()
-            if qty and qty in v.columns:
-                v[qty] = pd.to_numeric(v[qty], errors='coerce').fillna(0.0)
-            if ucost and ucost in v.columns:
-                v[ucost] = pd.to_numeric(v[ucost], errors='coerce')
-
-            # Current on-hand units
-            if cid and wh and qty:
-                grp_cols = [wh, cid]
-                if cname:
-                    grp_cols.append(cname)
-                inv_agg = v.groupby(grp_cols, dropna=False, as_index=False)[qty].sum().rename(columns={qty: 'on_hand_units'})
-            else:
-                inv_agg = pd.DataFrame()
-
-            # Weighted average unit cost from positive (inbound) movements with a unit_cost
-            if ucost and cid and wh and qty and (ucost in v.columns):
-                pos = v[(v[qty] > 0) & (v[ucost].notna())].copy()
-                if not pos.empty:
-                    pos['__ext'] = pos[qty] * pos[ucost]
-                    cost_grp = pos.groupby([wh, cid], as_index=False).agg(
-                        in_qty=(qty, 'sum'),
-                        in_ext=('__ext', 'sum'),
-                    )
-                    cost_grp['avg_unit_cost'] = cost_grp.apply(
-                        lambda r: (float(r['in_ext']) / float(r['in_qty'])) if float(r['in_qty']) else np.nan,
-                        axis=1,
-                    )
-                    inv_agg = inv_agg.merge(cost_grp[[wh, cid, 'avg_unit_cost']], on=[wh, cid], how='left')
-                    inv_agg['stock_value_est'] = inv_agg.apply(
-                        lambda r: (float(r.get('on_hand_units') or 0) * float(r.get('avg_unit_cost') or 0))
-                        if pd.notna(r.get('avg_unit_cost')) else np.nan,
-                        axis=1,
-                    )
-
-            # Merge manual/effective product pricing (saved on composite product)
-            try:
-                if composites_df is not None and not composites_df.empty and cid:
-                    _pid = _col(composites_df, 'id_composite', 'id')
-                    _mp = _col(composites_df, 'manual_unit_price')
-                    _kc = _col(composites_df, 'kegging_unit_cost')
-                    _ccy = _col(composites_df, 'price_currency')
-                    keep = [c for c in [_pid, _mp, _kc, _ccy] if c]
-                    if keep:
-                        pmap = composites_df[keep].copy()
-                        # standardize
-                        if _pid and _pid != 'composite_id':
-                            pmap = pmap.rename(columns={_pid: 'composite_id'})
-                        if _mp and _mp != 'manual_unit_price':
-                            pmap = pmap.rename(columns={_mp: 'manual_unit_price'})
-                        if _kc and _kc != 'kegging_unit_cost':
-                            pmap = pmap.rename(columns={_kc: 'kegging_unit_cost'})
-                        if _ccy and _ccy != 'price_currency':
-                            pmap = pmap.rename(columns={_ccy: 'price_currency'})
-
-                        inv_agg = inv_agg.merge(pmap, on='composite_id', how='left')
-                        inv_agg['manual_unit_price'] = pd.to_numeric(inv_agg.get('manual_unit_price'), errors='coerce')
-                        inv_agg['kegging_unit_cost'] = pd.to_numeric(inv_agg.get('kegging_unit_cost'), errors='coerce')
-                        inv_agg['effective_unit_price'] = inv_agg.apply(
-                            lambda r: (float(r.get('kegging_unit_cost')) if pd.notna(r.get('kegging_unit_cost')) and float(r.get('kegging_unit_cost') or 0) > 0
-                                      else (float(r.get('manual_unit_price')) if pd.notna(r.get('manual_unit_price')) else np.nan)),
-                            axis=1,
-                        )
-                        inv_agg['stock_value_price'] = inv_agg.apply(
-                            lambda r: (float(r.get('on_hand_units') or 0) * float(r.get('effective_unit_price') or 0))
-                            if pd.notna(r.get('effective_unit_price')) else np.nan,
-                            axis=1,
-                        )
-            except Exception:
-                pass
-
-        # --- Filters ---
-        dep_name_col = _col(deposits_df, 'name')
-        deposit_names = deposits_df[dep_name_col].dropna().astype(str).tolist() if (deposits_df is not None and not deposits_df.empty and dep_name_col) else []
-        all_wh = sorted(list(set((inv_agg['warehouse'].astype(str).tolist() if 'warehouse' in inv_agg.columns else []) + deposit_names)))
-        f1, f2 = st.columns([2, 3])
-        with f1:
-            wh_filter = st.selectbox('Warehouse / Deposit', ['All'] + all_wh, index=0)
-        with f2:
-            name_filter = st.text_input('Search product', value='')
-
-        view = inv_agg.copy() if inv_agg is not None else pd.DataFrame()
-        if not view.empty:
-            if wh_filter != 'All' and 'warehouse' in view.columns:
-                view = view[view['warehouse'].astype(str) == str(wh_filter)]
-            if name_filter.strip() and ('composite_name' in view.columns):
-                view = view[view['composite_name'].astype(str).str.lower().str.contains(name_filter.strip().lower(), na=False)]
-
-        # --- Display ---
-        if view is None or view.empty:
-            st.info('No stock rows to display (after filters).')
-        else:
-            show_cols = [
-                c for c in [
-                    'warehouse',
-                    'composite_name',
-                    'composite_id',
-                    'on_hand_units',
-                    'effective_unit_price',
-                    'stock_value_price',
-                    'avg_unit_cost',
-                    'stock_value_est',
-                    'price_currency',
-                ] if c in view.columns
-            ]
-            st.dataframe(view.sort_values(['warehouse','composite_name'] if 'composite_name' in view.columns else view.columns[0]), use_container_width=True)
-
-        st.markdown('---')
-        st.subheader('Add opening stock / manual adjustment')
-        if not can_write():
-            st.info('Admin edit mode required to add or adjust stock.')
-        else:
-            comp_id_col = _col(composites_df, 'id_composite', 'id')
-            comp_name_col = _col(composites_df, 'name')
-            comp_records = composites_df.to_dict('records') if composites_df is not None and not composites_df.empty else []
-
-            def _p_label(r):
-                return f"{str(r.get(comp_name_col) or '')} (#{r.get(comp_id_col,'')})"
-
-            with st.form('fg_opening_stock_form', clear_on_submit=True):
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    sel_wh = st.selectbox('Warehouse / Deposit*', deposit_names if deposit_names else (all_wh or ['Main']))
-                    sel_reason = st.selectbox('Reason', ['Opening Balance', 'Adjustment IN', 'Adjustment OUT', 'Transfer'], index=0)
-                with c2:
-                    sel_prod = st.selectbox('Composite product*', comp_records, format_func=_p_label)
-                    qty_units = st.number_input('Quantity (units)', min_value=0.0, value=0.0, step=1.0)
-                with c3:
-                    unit_cost = st.number_input('Unit cost (optional)', min_value=0.0, value=0.0, step=0.01, format='%.2f')
-                    currency = st.text_input('Currency', value='NOK')
-
-                move_date = st.date_input('Date', date.today())
-                notes = st.text_area('Notes', height=80)
-
-                # Transfer extra fields
-                to_wh = None
-                if sel_reason == 'Transfer':
-                    to_wh = st.selectbox('Transfer TO', [w for w in (deposit_names or all_wh) if str(w) != str(sel_wh)])
-
-                submit_stock = st.form_submit_button('Save movement', type='primary', use_container_width=True)
-
-            if submit_stock:
-                require_admin_action()
-                if sel_prod is None or qty_units <= 0:
-                    st.error('Select a product and set quantity > 0.')
-                else:
-                    pid = int(float(sel_prod.get(comp_id_col))) if comp_id_col else None
-                    pname = str(sel_prod.get(comp_name_col) or '')
-                    dt = pd.to_datetime(move_date, utc=True)
-                    u = float(unit_cost or 0)
-                    if sel_reason == 'Adjustment OUT':
-                        q = -float(qty_units)
-                    else:
-                        q = float(qty_units)
-
-                    def _insert_movement(warehouse_name: str, qty_val: float, reason_val: str, notes_val: str):
-                        row = {
-                            'composite_id': pid,
-                            'composite_name': pname,
-                            'warehouse': str(warehouse_name),
-                            'quantity_units': float(qty_val),
-                            'movement_date': dt,
-                            'reason': reason_val,
-                            'currency': (currency or 'NOK').strip() or 'NOK',
-                            'notes': notes_val,
-                        }
-                        if u and qty_val > 0:
-                            row['unit_cost'] = float(u)
-                            row['total_cost'] = float(u) * float(qty_val)
-                        insert_data('composite_inventory', row)
-
-                    if sel_reason == 'Transfer':
-                        if not to_wh:
-                            st.error('Select a destination warehouse for transfer.')
-                        else:
-                            _insert_movement(str(sel_wh), -float(qty_units), 'Transfer OUT', notes)
-                            _insert_movement(str(to_wh), float(qty_units), 'Transfer IN', notes)
-                            st.success('✅ Transfer recorded.')
-                            st.rerun()
-                    else:
-                        _insert_movement(str(sel_wh), float(q), sel_reason, notes)
-                        st.success('✅ Stock movement recorded.')
-                        st.rerun()
-
-        st.markdown('---')
-        st.subheader('Excel import / export for opening stock')
-        st.caption('Download a template, fill it in Excel, then upload to create opening stock movements.')
-
-        def _make_fg_template() -> bytes:
-            out = io.BytesIO()
-            # product_unit_price/product_currency are optional and (if provided) update the composite product price
-            # so the "Stock (Warehouses)" view can show a price-based stock value right after an opening import.
-            cols = [
-                'composite_id', 'composite_name',
-                'product_unit_price', 'product_currency',
-                'warehouse', 'quantity_units',
-                'unit_cost', 'currency',
-                'movement_date', 'reason', 'notes'
-            ]
-            
-            # Get first composite for example
-            example_data = {}
-            if composites_df is not None and not composites_df.empty and comp_id_col and comp_name_col:
-                example_data = {
-                    'composite_id': int(composites_df.iloc[0][comp_id_col]),
-                    'composite_name': str(composites_df.iloc[0][comp_name_col] or ''),
-                    'product_unit_price': 0.0,
-                    'product_currency': 'NOK',
-                    'warehouse': deposit_names[0] if deposit_names else 'Main',
-                    'quantity_units': 10,
-                    'unit_cost': 120.0,
-                    'currency': 'NOK',
-                    'movement_date': date.today().isoformat(),
-                    'reason': 'Opening Balance',
-                    'notes': 'Initial stock before app',
-                }
-            else:
-                example_data = {
-                    'composite_id': None,
-                    'composite_name': '',
-                    'product_unit_price': 0.0,
-                    'product_currency': 'NOK',
-                    'warehouse': 'Main',
-                    'quantity_units': 10,
-                    'unit_cost': 120.0,
-                    'currency': 'NOK',
-                    'movement_date': date.today().isoformat(),
-                    'reason': 'Opening Balance',
-                    'notes': 'Initial stock before app',
-                }
-            
-            example = pd.DataFrame([example_data])[cols]
-            
-            # Products lookup sheet
-            products_list = pd.DataFrame()
-            if composites_df is not None and not composites_df.empty and comp_id_col and comp_name_col:
-                products_list = pd.DataFrame([
-                    {'composite_id': int(r.get(comp_id_col)), 'composite_name': str(r.get(comp_name_col) or '')} 
-                    for _, r in composites_df.iterrows()
-                ])
-            
-            # Warehouses lookup sheet
-            deposits_list = pd.DataFrame([{'warehouse': str(n)} for n in (deposit_names or [])])
-            
-            with pd.ExcelWriter(out, engine='openpyxl') as writer:
-                example.to_excel(writer, sheet_name='FinishedGoods_Import', index=False)
-                if not products_list.empty:
-                    products_list.to_excel(writer, sheet_name='Products_Lookup', index=False)
-                if not deposits_list.empty:
-                    deposits_list.to_excel(writer, sheet_name='Warehouses_Lookup', index=False)
-            
-            out.seek(0)
-            return out.read()
-
-        st.download_button(
-            '⬇️ Download template (FinishedGoods_Import.xlsx)',
-            data=_make_fg_template(),
-            file_name='FinishedGoods_Import.xlsx',
-            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            use_container_width=True,
-        )
-
-        up = st.file_uploader('Upload filled template', type=['xlsx'], key='fg_import_xlsx')
-        if up is not None:
-            if not can_write():
-                st.error('Admin edit mode required to import.')
-            else:
-                try:
-                    xls = pd.ExcelFile(up)
-                    sheet = 'FinishedGoods_Import' if 'FinishedGoods_Import' in xls.sheet_names else xls.sheet_names[0]
-                    df_imp = pd.read_excel(xls, sheet_name=sheet)
-                    df_imp = df_imp.replace({np.nan: None})
-
-                    required = {'warehouse', 'quantity_units'}
-                    if not required.issubset(set([str(c) for c in df_imp.columns])):
-                        st.error(f"Missing required columns: {', '.join(sorted(required))}")
-                    else:
-                        # Resolve ids by name when needed
-                        name_to_id = {}
-                        if composites_df is not None and not composites_df.empty and comp_id_col and comp_name_col:
-                            for _, rr in composites_df.iterrows():
-                                name_to_id[str(rr.get(comp_name_col) or '')] = int(float(rr.get(comp_id_col)))
-
-                        inserted = 0
-                        for _, rr in df_imp.iterrows():
-                            whv = str(rr.get('warehouse') or '').strip()
-                            if not whv:
-                                continue
-                            qv = rr.get('quantity_units')
-                            try:
-                                qv = float(qv or 0)
-                            except Exception:
-                                qv = 0.0
-                            if abs(qv) < 1e-12:
-                                continue
-
-                            pid = rr.get('composite_id')
-                            if pid is None and rr.get('composite_name') is not None:
-                                pid = name_to_id.get(str(rr.get('composite_name') or ''))
-                            try:
-                                pid = int(float(pid)) if pid is not None else None
-                            except Exception:
-                                pid = None
-
-                            # Optional: update the composite product's manual unit price during opening imports
-                            # (useful to immediately get price-based stock value in the Warehouse view).
-                            p_unit_price = rr.get('product_unit_price')
-                            if p_unit_price is None:
-                                # common legacy aliases
-                                p_unit_price = rr.get('manual_unit_price') or rr.get('unit_price') or rr.get('price')
-                            try:
-                                p_unit_price = float(p_unit_price) if p_unit_price is not None else 0.0
-                            except Exception:
-                                p_unit_price = 0.0
-
-                            p_ccy = str(rr.get('product_currency') or rr.get('price_currency') or rr.get('currency') or 'NOK').strip() or 'NOK'
-                            if pid is not None and p_unit_price and p_unit_price > 0:
-                                try:
-                                    update_data(
-                                        'composite_products',
-                                        {'manual_unit_price': float(p_unit_price), 'price_currency': p_ccy},
-                                        "id_composite = :id",
-                                        {'id': int(pid)},
-                                    )
-                                except Exception:
-                                    # fallback by name
-                                    try:
-                                        if rr.get('composite_name') is not None:
-                                            update_data(
-                                                'composite_products',
-                                                {'manual_unit_price': float(p_unit_price), 'price_currency': p_ccy},
-                                                "name = :n",
-                                                {'n': str(rr.get('composite_name') or '')},
-                                            )
-                                    except Exception:
-                                        pass
-
-                            pname = str(rr.get('composite_name') or '')
-                            if not pname and pid is not None and composites_df is not None and not composites_df.empty and comp_id_col and comp_name_col:
-                                mm = composites_df[composites_df[comp_id_col].astype(float) == float(pid)]
-                                if not mm.empty:
-                                    pname = str(mm.iloc[0][comp_name_col])
-
-                            dtv = rr.get('movement_date') or rr.get('date') or rr.get('created_date')
-                            dt = pd.to_datetime(dtv, errors='coerce', utc=True)
-                            if pd.isna(dt):
-                                dt = pd.to_datetime(date.today(), utc=True)
-
-                            reason = str(rr.get('reason') or 'Opening Balance')
-                            notes = str(rr.get('notes') or '')
-
-                            u = rr.get('unit_cost')
-                            try:
-                                u = float(u) if u is not None else 0.0
-                            except Exception:
-                                u = 0.0
-                            curr = str(rr.get('currency') or 'NOK').strip() or 'NOK'
-
-                            row = {
-                                'composite_id': pid,
-                                'composite_name': pname,
-                                'warehouse': whv,
-                                'quantity_units': float(qv),
-                                'movement_date': dt,
-                                'reason': reason,
-                                'currency': curr,
-                                'notes': notes,
-                            }
-                            if u and qv > 0:
-                                row['unit_cost'] = float(u)
-                                row['total_cost'] = float(u) * float(qv)
-
-                            insert_data('composite_inventory', row)
-                            inserted += 1
-
-                        st.success(f"✅ Imported {inserted} finished goods movements.")
-                        st.rerun()
-                except Exception as e:
-                    st.error(f"Import error: {e}")
-
-elif page == "Orders":
-    st.title("🧾 Orders")
-
-    deposits_df = data.get('deposits', pd.DataFrame())
-    customers_df = data.get('customers', pd.DataFrame())
-    products_df = data.get('composite_products', pd.DataFrame())
-    inv_df = data.get('composite_inventory', pd.DataFrame())
-    orders_df = data.get('sales_orders', pd.DataFrame())
-    items_df = data.get('sales_order_items', pd.DataFrame())
-
-    def _safe_str(x):
-        return '' if x is None else str(x)
-
-    def _available_units(composite_id: int, warehouse: str) -> float:
-        if inv_df is None or inv_df.empty:
-            return 0.0
-        cid = _col(inv_df, 'composite_id')
-        wcol = _col(inv_df, 'warehouse')
-        qcol = _col(inv_df, 'quantity_units')
-        if not (cid and wcol and qcol):
-            return 0.0
-        v = inv_df.copy()
-        try:
-            v = v[(v[cid].astype(float) == float(composite_id)) & (v[wcol].astype(str) == str(warehouse))]
-            return float(v[qcol].sum() or 0)
-        except Exception:
-            return 0.0
-
-    def _generate_order_pdf(order_row: dict, lines: pd.DataFrame, customer_row: dict | None, deposit_row: dict | None) -> bytes:
-        from reportlab.lib.pagesizes import A4
-        from reportlab.pdfgen import canvas
-        from reportlab.lib.units import mm
-
+                    rows = [{**base, "warehouse": w, "quantity_units": -q if mode == "Adjustment OUT" else q, "reason": mode, **({"unit_cost": cost, "total_cost": cost * q} if cost else {})}]
+                t.insert_many("composite_inventory", rows)
+        act(save, "Stock updated.", lambda _: st.session_state.update(fg_n=st.session_state.get("fg_n", 0) + 1))
+
+
+def fg_import():
+    if locked("import stock"):
+        return
+    df, wh = T("composite_products"), warehouses()
+    st.write("For opening stock of many products at once. Download the template, fill in the units and upload it.")
+
+    @st.cache_data(show_spinner=False)
+    def template(names, whs, d):
         buf = io.BytesIO()
-        c = canvas.Canvas(buf, pagesize=A4)
-        w, h = A4
-        y = h - 18*mm
+        with pd.ExcelWriter(buf, engine="openpyxl") as w:
+            pd.DataFrame([{"composite_id": i, "composite_name": n, "product_unit_price": None, "product_currency": CUR, "warehouse": whs[0], "quantity_units": 0, "unit_cost": None, "currency": CUR, "movement_date": d, "reason": "Opening Balance", "notes": ""} for i, n in names] or [{"composite_id": None, "composite_name": "", "warehouse": whs[0], "quantity_units": 0}]).to_excel(w, sheet_name="FinishedGoods_Import", index=False)
+            pd.DataFrame({"warehouse": whs}).to_excel(w, sheet_name="Warehouses_Lookup", index=False)
+        return buf.getvalue()
+    st.download_button("Download template", template(tuple(zip(df["id_composite"], df["name"])), tuple(wh), str(today())), "FinishedGoods_Import.xlsx", icon=":material/download:")
+    up = st.file_uploader("Filled template", type=["xlsx"], key=f"fgi_{st.session_state.get('fgi_n', 0)}")
+    if not up:
+        return
+    try:
+        x = pd.read_excel(up, sheet_name=None, dtype=object)
+        x = x.get("FinishedGoods_Import", next(iter(x.values())))
+    except Exception:
+        st.error("This file can't be read. Use the template.")
+        return
+    if not {"warehouse", "quantity_units"} <= set(x.columns):
+        st.error("The file needs the columns warehouse and quantity_units.")
+        return
+    ids, by = dict(zip(df["id_composite"], df["name"])), {norm(n): i for i, n in zip(df["id_composite"], df["name"])}
+    rows, bad, prices = [], [], {}
+    for n, r in enumerate(x.to_dict("records"), 2):
+        q = num(r.get("quantity_units"))
+        if abs(q) < 1e-9:
+            continue
+        i = sid(r.get("composite_id"))
+        i = i if i in ids else by.get(norm(r.get("composite_name")))
+        if not i or not txt(r["warehouse"]):
+            bad.append(n)
+            continue
+        u = num(r.get("unit_cost"))
+        rows.append({"composite_id": i, "composite_name": ids[i], "warehouse": txt(r["warehouse"]), "quantity_units": q, "movement_date": as_date(r.get("movement_date"), today()), "reason": txt(r.get("reason")) or "Opening Balance", "currency": txt(r.get("currency")) or CUR, "notes": txt(r.get("notes")), **({"unit_cost": u, "total_cost": u * q} if u and q > 0 else {})})
+        if num(r.get("product_unit_price")) > 0:
+            prices[i] = {"manual_unit_price": num(r["product_unit_price"]), "price_currency": txt(r.get("product_currency")) or CUR}
+    if bad:
+        st.error(f"Rows {', '.join(map(str, bad))} have no known product or no warehouse. Fix them and upload again.")
+        return
+    table(pd.DataFrame(rows), {"composite_name": ("Product", "t"), "warehouse": ("Warehouse", "t"), "quantity_units": ("Units", "n0")}, empty="No row has units.")
+    if rows and st.button(f"Import {plural(len(rows), 'row')}", type="primary"):
+        def save():
+            with tx() as t:
+                t.insert_many("composite_inventory", rows)
+                for i, p in prices.items():
+                    t.update("composite_products", i, p)
+        act(save, f"{plural(len(rows), 'row')} imported.", lambda _: st.session_state.update(fgi_n=st.session_state.get("fgi_n", 0) + 1))
 
-        order_no = _safe_str(order_row.get('order_no') or f"#{order_row.get('id_sales_order','')}")
-        status = _safe_str(order_row.get('status'))
-        currency = _safe_str(order_row.get('currency') or 'NOK')
 
-        c.setFont('Helvetica-Bold', 15)
-        c.drawString(18*mm, y, 'ORDER CONFIRMATION')
-        y -= 8*mm
-        c.setFont('Helvetica', 10)
-        c.drawString(18*mm, y, f"Order: {order_no}    Status: {status}")
-        y -= 6*mm
-        c.drawString(18*mm, y, f"Order date: {_safe_str(order_row.get('order_date'))}    Delivery: {_safe_str(order_row.get('delivery_date'))}")
-        y -= 8*mm
+# ---------- Pedidos ----------
+def page_orders():
+    need("sales_orders", "sales_order_items", "customers", "deposits", "composite_products", "composite_inventory")
+    title("Orders")
+    sec = sections("ord_sec", ["Orders", "New order", "Customers", "Warehouses"])
+    {"Orders": orders_sec, "New order": new_order, "Customers": customers_sec, "Warehouses": deposits_sec}[sec]()
 
-        cust_name = _safe_str(order_row.get('customer_name') or (customer_row or {}).get('name'))
-        dep_name = _safe_str(order_row.get('deposit_name') or (deposit_row or {}).get('name'))
 
-        c.setFont('Helvetica-Bold', 11)
-        c.drawString(18*mm, y, 'Customer')
-        y -= 5*mm
-        c.setFont('Helvetica', 10)
-        c.drawString(18*mm, y, cust_name)
-        y -= 5*mm
-        if customer_row:
-            if customer_row.get('org_no'):
-                c.drawString(18*mm, y, f"Org: {_safe_str(customer_row.get('org_no'))}")
-                y -= 5*mm
-            if customer_row.get('delivery_address'):
-                for line in _safe_str(customer_row.get('delivery_address')).split('\n'):
-                    c.drawString(18*mm, y, line[:100])
-                    y -= 4.5*mm
-            if customer_row.get('email') or customer_row.get('phone'):
-                c.drawString(18*mm, y, f"Email: {_safe_str(customer_row.get('email'))}   Phone: {_safe_str(customer_row.get('phone'))}")
-                y -= 5*mm
-        y -= 2*mm
+def orders_sec():
+    o = T("sales_orders")
+    if o.empty:
+        st.info("No orders yet. Create one in New order.")
+        return
+    c = st.columns([1.2, 1.4, 1.4])
+    s = pick_in(c[0], "Status", ["Open", "All", "Draft", "Confirmed", "Fulfilled", "Cancelled"], "os")
+    cu = pick_in(c[1], "Customer", ["All", *sorted(x for x in o["customer_name"].unique() if x)], "oc")
+    de = pick_in(c[2], "Warehouse", ["All", *sorted(x for x in o["deposit_name"].unique() if x)], "od")
+    v = o[o["status"].isin(["Draft", "Confirmed"])] if s == "Open" else (o if s == "All" else o[o["status"] == s])
+    if cu != "All":
+        v = v[v["customer_name"] == cu]
+    if de != "All":
+        v = v[v["deposit_name"] == de]
+    v = v.iloc[::-1].sort_values("delivery_date", ascending=s == "Open", kind="stable")
+    table(v, {"order_no": ("Order", "t"), "customer_name": ("Customer", "t"), "order_date": ("Ordered", "date"), "delivery_date": ("Delivery", "date"), "deposit_name": ("Warehouse", "t"), "status": ("Status", "t"), "total": ("Total", "n2"), "currency": ("Currency", "t")}, empty="No orders with these filters.")
+    if v.empty:
+        return
+    by = {r["id_sales_order"]: r for r in v.to_dict("records")}
+    i = pick("Open order", by, "order_sel", lambda x: f"{by[x]['order_no'] or '#' + x}, {by[x]['customer_name']}, {by[x]['status'].lower()}")
+    r = by[i]
+    h(r["order_no"] or f"Order #{i}")
+    st.write(f"**{r['customer_name']}**, delivery {day(r['delivery_date'])} from {r['deposit_name']}. Status: **{r['status']}**" + (f" on {day(r['fulfilled_date'])}" if r["status"] == "Fulfilled" else "") + ".")
+    ls, g = order_lines(i), on_hand()
+    g = g[g["warehouse"] == r["deposit_name"]].set_index("composite_id")["units"]
+    spec = {"product_name": ("Product", "t"), "quantity": ("Qty", "n0"), "unit": ("Unit", "t"), "unit_price": ("Price", "n2"), "line_total": (f"Total, {r['currency'] or CUR}", "n2")}
+    if r["status"] in {"Draft", "Confirmed"}:
+        ls = ls.assign(have=lookup(ls["product_id"], g))
+        spec["have"] = ("In stock there", "n0")
+    table(ls, spec, empty="This order has no items.")
+    st.write(f"Total **{money(r['total'], 2, r['currency'])}**")
+    if r["notes"]:
+        st.caption(r["notes"])
+    with st.container(horizontal=True):
+        if can_write():
+            if r["status"] == "Draft" and st.button("Confirm order", key=f"oc_{i}", type="primary"):
+                act(lambda: set_order(r, "confirm"), f"{r['order_no']} confirmed.")
+            if r["status"] in {"Draft", "Confirmed"} and confirm("Deliver", f"Take the items out of {r['deposit_name']} and mark the order as fulfilled?", f"of_{i}", "Deliver and update stock", icon=":material/local_shipping:", type="primary" if r["status"] == "Confirmed" else "secondary"):
+                act(lambda: set_order(r, "fulfill"), f"{r['order_no']} delivered. Stock updated.")
+            if r["status"] != "Cancelled" and confirm("Cancel order", "The items go back to stock." if r["status"] == "Fulfilled" else "The order stays in the list as cancelled.", f"ox_{i}", "Cancel it"):
+                act(lambda: set_order(r, "cancel"), f"{r['order_no']} cancelled.")
+        k = f"opdf_{i}_{r['status']}"
+        if st.button("Prepare confirmation", key=f"mk_{k}", icon=":material/picture_as_pdf:"):
+            st.session_state[k] = order_pdf(r)
+        if k in st.session_state:
+            st.download_button("Download PDF", st.session_state[k], f"order_{r['order_no'] or i}.pdf", "application/pdf", key=f"dl_{k}")
 
-        c.setFont('Helvetica-Bold', 11)
-        c.drawString(18*mm, y, 'Dispatch / Deposit')
-        y -= 5*mm
-        c.setFont('Helvetica', 10)
-        c.drawString(18*mm, y, dep_name)
-        y -= 8*mm
 
-        # Table header
-        c.setFont('Helvetica-Bold', 10)
-        c.drawString(18*mm, y, 'Product')
-        c.drawString(120*mm, y, 'Qty')
-        c.drawString(145*mm, y, f"Unit ({currency})")
-        c.drawString(175*mm, y, f"Total ({currency})")
-        y -= 4*mm
-        c.line(18*mm, y, 195*mm, y)
-        y -= 6*mm
+@st.fragment
+def new_order():
+    if locked("create an order"):
+        return
+    cu, de, pr = T("customers"), T("deposits"), T("composite_products")
+    cu, de = cu[cu["status"].str.lower() != "inactive"], de[de["status"].str.lower() != "inactive"]
+    pr = pr[pr["status"].str.lower() != "inactive"]
+    miss = [n for n, d in (("a customer in Customers", cu), ("a warehouse in Warehouses", de), ("a product in Products", pr)) if d.empty]
+    if miss:
+        st.info("Before the first order, add " + ", ".join(miss) + ".")
+        return
+    C, D = {r["id_customer"]: r for r in cu.sort_values("name").to_dict("records")}, {r["id_deposit"]: r for r in de.to_dict("records")}
+    by = {r["id_composite"]: r for r in pr.sort_values("name").to_dict("records")}
+    n = st.session_state.get("so_n", 0)
+    c = st.columns([2, 1.6, 1.1, 1.1, 0.9])
+    ci = c[0].selectbox("Customer", list(C), format_func=lambda x: C[x]["name"], index=None, placeholder="Choose", key=f"so_c_{n}")
+    di = c[1].selectbox("Warehouse", list(D), format_func=lambda x: D[x]["name"], key=f"so_d_{n}")
+    d0 = c[2].date_input("Order date", today(), key=f"so_o_{n}")
+    d1 = c[3].date_input("Delivery", today() + timedelta(days=1), key=f"so_v_{n}")
+    ccy = c[4].selectbox("Currency", list(dict.fromkeys([CUR, "NOK", "SEK", "DKK", "EUR", "USD"])), key=f"so_y_{n}")
+    g = on_hand()
+    g = g[g["warehouse"] == D[di]["name"]].set_index("composite_id")["units"]
+    op = T("sales_orders")
+    op = op[op["status"].isin(["Draft", "Confirmed"]) & (op["deposit_name"] == D[di]["name"])]["id_sales_order"]
+    it = T("sales_order_items")
+    res = it[it["sales_order_id"].isin(op)].groupby("product_id")["quantity"].sum()
 
-        # Lines
-        c.setFont('Helvetica', 10)
-        subtotal = 0.0
-        if lines is not None and not lines.empty:
-            for _, r in lines.iterrows():
-                pname = _safe_str(r.get('product_name'))
-                qty = float(r.get('quantity') or 0)
-                unit_price = float(r.get('unit_price') or 0)
-                total = float(r.get('line_total') or (qty * unit_price))
-                subtotal += total
+    def hint(i, q):
+        a, r = float(g.get(i, 0)), float(res.get(i, 0))
+        return f"{fmt(a)} in stock" + (f", {fmt(r)} already promised." if r else "."), q > a - r + 1e-9
+    ls = lines(f"so_{n}", list(by), lambda i: by[i]["name"] if i in by else i, lambda i: by[i]["output_unit"] if i in by else "", price=lambda i: price_of(by[i]), hint=hint, what="Product", add="Add product", price_label=f"Price, {ccy}")
+    notes = st.text_input("Notes", key=f"so_t_{n}")
+    st.write(f"Total **{money(sum(x['qty'] * x['price'] for x in ls), 2, ccy)}**")
+    if st.button("Create order", type="primary", key="so_go"):
+        act(lambda: create_order(C.get(ci), D.get(di), d0, d1, ccy, notes, [{**x, "id": x["item"], "name": by[x["item"]]["name"]} for x in ls]), lambda no: f"Order {no} created as draft.",
+            lambda _: (clear_lines(f"so_{n}"), st.session_state.update(so_n=n + 1, _goto_ord="Orders")))
 
-                # wrap product name if long
-                pname_lines = [pname[i:i+52] for i in range(0, len(pname), 52)] or ['']
-                c.drawString(18*mm, y, pname_lines[0])
-                c.drawRightString(140*mm, y, f"{qty:g}")
-                c.drawRightString(170*mm, y, f"{unit_price:.2f}")
-                c.drawRightString(195*mm, y, f"{total:.2f}")
-                y -= 5*mm
-                for extra in pname_lines[1:]:
-                    c.drawString(18*mm, y, extra)
-                    y -= 4.5*mm
 
-                if y < 25*mm:
-                    c.showPage()
-                    y = h - 18*mm
-                    c.setFont('Helvetica', 10)
+def customer_fields(r, k):
+    c = st.columns(3)
+    d = {"name": c[0].text_input("Name", r.get("name", ""), key=f"{k}_n"), "org_no": c[1].text_input("Org. number", r.get("org_no", ""), key=f"{k}_o"), "status": c[2].selectbox("Status", ["Active", "Inactive"], index=int(r.get("status") == "Inactive"), key=f"{k}_s"),
+         "email": c[0].text_input("Email", r.get("email", ""), key=f"{k}_e"), "phone": c[1].text_input("Phone", r.get("phone", ""), key=f"{k}_p")}
+    c = st.columns(3)
+    d.update(delivery_address=c[0].text_area("Delivery address", r.get("delivery_address", ""), key=f"{k}_d", height=90), billing_address=c[1].text_area("Billing address", r.get("billing_address", ""), key=f"{k}_b", height=90), notes=c[2].text_area("Notes", r.get("notes", ""), key=f"{k}_t", height=90))
+    return d
 
-        y -= 2*mm
-        c.line(120*mm, y, 195*mm, y)
-        y -= 6*mm
-        c.setFont('Helvetica-Bold', 11)
-        c.drawRightString(170*mm, y, 'Subtotal:')
-        c.drawRightString(195*mm, y, f"{subtotal:.2f}")
-        y -= 6*mm
-        total_val = float(order_row.get('total') or subtotal)
-        c.drawRightString(170*mm, y, 'Total:')
-        c.drawRightString(195*mm, y, f"{total_val:.2f}")
-        y -= 10*mm
 
-        notes = _safe_str(order_row.get('notes'))
-        if notes:
-            c.setFont('Helvetica-Bold', 10)
-            c.drawString(18*mm, y, 'Notes')
-            y -= 5*mm
-            c.setFont('Helvetica', 10)
-            for line in notes.split('\n'):
-                c.drawString(18*mm, y, line[:110])
-                y -= 4.5*mm
-                if y < 20*mm:
-                    c.showPage()
-                    y = h - 18*mm
-                    c.setFont('Helvetica', 10)
+def customers_sec():
+    df, o = T("customers"), T("sales_orders")
+    ok = o[o["status"] == "Fulfilled"]
+    last = o.groupby("customer_id")["order_date"].max().to_dict()
+    v = df.assign(rev=lookup(df["id_customer"], ok.groupby("customer_id")["total"].sum()), last=pd.to_datetime(pd.Series([last.get(i) for i in df["id_customer"]], index=df.index, dtype=object)))
+    table(v.sort_values("rev", ascending=False), {"name": ("Customer", "t"), "email": ("Email", "t"), "phone": ("Phone", "t"), "rev": ("Delivered, total", "n0"), "last": ("Last order", "date"), "status": ("Status", "t")}, empty="No customers yet.")
+    record_editor("customers", df, "customer", customer_fields, ("sales_orders.customer_name",), lambda r: (o["customer_id"] == r["id_customer"]).any(), "It has orders. Set it to Inactive instead")
 
-        c.showPage()
-        c.save()
-        buf.seek(0)
-        return buf.read()
 
-    tab_dep, tab_cust, tab_new, tab_list = st.tabs([
-        "📦 Deposits",
-        "👥 Customers",
-        "🧾 New Order",
-        "📜 Orders",
-    ])
+def deposit_fields(r, k):
+    c = st.columns(4)
+    d = {"name": c[0].text_input("Name", r.get("name", ""), key=f"{k}_n"), "city": c[1].text_input("City", r.get("city", ""), key=f"{k}_c"), "country": c[2].text_input("Country", r.get("country", "") or "Norway", key=f"{k}_y"), "status": c[3].selectbox("Status", ["Active", "Inactive"], index=int(r.get("status") == "Inactive"), key=f"{k}_s")}
+    c = st.columns(2)
+    d.update(address=c[0].text_input("Address", r.get("address", ""), key=f"{k}_a"), notes=c[1].text_input("Notes", r.get("notes", ""), key=f"{k}_t"))
+    return d
 
-    with tab_dep:
-        st.subheader("Deposits")
-        if not can_write():
-            st.info("Guest mode: you can view deposits, but only admin can create/edit.")
 
-        # Create
-        with st.form('deposit_create', clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            with c1:
-                dep_name = st.text_input('Name*')
-                dep_city = st.text_input('City')
-            with c2:
-                dep_country = st.text_input('Country')
-                dep_status = st.selectbox('Status', ['Active', 'Inactive'], index=0)
-            dep_address = st.text_area('Address', height=80)
-            dep_notes = st.text_area('Notes', height=80)
-            submit = st.form_submit_button('Add deposit', type='primary', use_container_width=True)
+def deposits_sec():
+    df, g = T("deposits"), on_hand()
+    table(df.assign(u=lookup(df["name"], g.groupby("warehouse")["units"].sum())), {"name": ("Warehouse", "t"), "address": ("Address", "t"), "city": ("City", "t"), "u": ("Units in stock", "n0"), "status": ("Status", "t")}, empty="No warehouses yet.")
+    record_editor("deposits", df, "warehouse", deposit_fields, ("composite_inventory.warehouse", "sales_orders.deposit_name", "production_keg_runs.warehouse"),
+                  lambda r: (T("composite_inventory")["warehouse"] == r["name"]).any() or (T("sales_orders")["deposit_id"] == r["id_deposit"]).any(), "It has stock or orders. Set it to Inactive instead")
 
-        if submit:
-            require_admin_action()
-            if not dep_name.strip():
-                st.error('Name is required.')
-            else:
-                insert_data('deposits', {
-                    'name': dep_name.strip(),
-                    'address': dep_address,
-                    'city': dep_city,
-                    'country': dep_country,
-                    'status': dep_status,
-                    'notes': dep_notes,
-                })
-                st.success('✅ Deposit added.')
-                st.rerun()
 
-        st.markdown('---')
-        if deposits_df is None or deposits_df.empty:
-            st.info('No deposits yet.')
+# ---------- Calendário ----------
+def page_calendar():
+    need("calendar_events", "tasks", "equipment", "production_batches", "breweries")
+    title("Calendar")
+    sec = sections("cal_sec", ["Month", "Events", "Tasks", "Cleaning and service"])
+    {"Month": cal_month, "Events": cal_events, "Tasks": cal_tasks, "Cleaning and service": cal_care}[sec]()
+
+
+def cal_month():
+    m = st.session_state.setdefault("cal_m", today().replace(day=1))
+
+    def move(n):
+        if n == 0:
+            st.session_state["cal_m"] = today().replace(day=1)
         else:
-            d_id = _col(deposits_df, 'id_deposit', 'id')
-            d_name = _col(deposits_df, 'name')
-            view = deposits_df.copy()
-            cols = [c for c in view.columns if c not in ('created_date',)]
-            st.dataframe(view[cols], use_container_width=True)
+            k = m.year * 12 + m.month - 1 + n
+            st.session_state["cal_m"] = date(k // 12, k % 12 + 1, 1)
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.button("Previous month", icon=":material/chevron_left:", on_click=move, args=(-1,))
+        st.button("Today", on_click=move, args=(0,))
+        st.button("Next month", icon=":material/chevron_right:", on_click=move, args=(1,))
+        st.subheader(f"{m:%B %Y}", anchor=False)
+    weeks = calendar.Calendar(0).monthdatescalendar(m.year, m.month)
+    it, used = {}, {}
+    for d, k, n, x, i in agenda_items(weeks[0][0], weeks[-1][-1]):
+        it.setdefault(d, []).append((k, n, x, i == "done"))
+        used[k if k in EVENT_COLORS else "Other"] = 1
+    out = "".join(f"<div class='dow'>{d}</div>" for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+    for w in weeks:
+        for d in w:
+            ev = "".join(f"<div class='ev{' done' if dn else ''}' style='background:{EVENT_COLORS.get(k, EVENT_COLORS['Other'])}' title='{esc(k)}: {esc(n)}{' / ' + esc(x) if x else ''}'>{esc(n)}</div>" for k, n, x, dn in it.get(d, []))
+            out += f"<div class='day{' off' if d.month != m.month else ''}{' now' if d == today() else ''}'><span class='n'>{d.day}</span>{ev}</div>"
+    st.markdown(f"<div class='cal'>{out}</div>" + (f"<div class='key'>{''.join(f'<span><i style=background:{EVENT_COLORS[k]}></i>{k}</span>' for k in used)}</div>" if used else ""), unsafe_allow_html=True)
 
-            if can_write() and d_id and d_name:
-                st.markdown('#### Edit deposit')
-                recs = view.sort_values(d_name).to_dict('records')
-                sel = st.selectbox('Select', recs, format_func=lambda r: f"{r.get(d_name,'')} (#{r.get(d_id,'')})")
-                with st.form('deposit_edit', clear_on_submit=False):
-                    n = st.text_input('Name', value=_safe_str(sel.get(d_name)))
-                    addr = st.text_area('Address', value=_safe_str(sel.get('address')), height=80)
-                    city = st.text_input('City', value=_safe_str(sel.get('city')))
-                    country = st.text_input('Country', value=_safe_str(sel.get('country')))
-                    status = st.selectbox('Status', ['Active','Inactive'], index=0 if _safe_str(sel.get('status','Active'))!='Inactive' else 1)
-                    notes = st.text_area('Notes', value=_safe_str(sel.get('notes')), height=80)
-                    save = st.form_submit_button('Save changes', type='primary', use_container_width=True)
 
-                if save:
-                    require_admin_action()
-                    update_data('deposits', {
-                        'name': n.strip(),
-                        'address': addr,
-                        'city': city,
-                        'country': country,
-                        'status': status,
-                        'notes': notes,
-                    }, f"{d_id} = :id", {'id': int(sel.get(d_id))})
-                    st.success('✅ Updated.')
-                    st.rerun()
+def occurrences(d, rep, until):
+    out, i = [d], 1
+    while rep != "Never" and len(out) < 400:
+        x = d + timedelta(days=i) if rep == "Daily" else d + timedelta(weeks=i) if rep == "Weekly" else (pd.Timestamp(d) + pd.DateOffset(months=i)).date()
+        if x > until:
+            break
+        out.append(x)
+        i += 1
+    return out
 
-    with tab_cust:
-        st.subheader("Customers")
-        if not can_write():
-            st.info("Guest mode: you can view customers, but only admin can create/edit.")
 
-        with st.form('customer_create', clear_on_submit=True):
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                cust_name = st.text_input('Name*')
-                cust_org = st.text_input('Org no')
-            with c2:
-                cust_email = st.text_input('Email')
-                cust_phone = st.text_input('Phone')
-            with c3:
-                cust_status = st.selectbox('Status', ['Active','Inactive'], index=0)
-            bill = st.text_area('Billing address', height=80)
-            deliver = st.text_area('Delivery address', height=80)
-            notes = st.text_area('Notes', height=80)
-            submit = st.form_submit_button('Add customer', type='primary', use_container_width=True)
+def cal_events():
+    df = T("calendar_events")
+    c = st.columns([1.2, 2])
+    past = c[0].toggle("Show past events", key="ev_past")
+    v = df if past else df[df["end_date"].fillna(df["start_date"]) >= pd.Timestamp(today())]
+    table(v.sort_values("start_date", ascending=not past), {"start_date": ("Date", "date"), "title": ("Event", "t"), "event_type": ("Type", "t"), "equipment": ("Equipment", "t"), "notes": ("Notes", "t")}, empty="No upcoming events.")
+    if not locked("add or edit events"):
+        event_form(v)
 
-        if submit:
-            require_admin_action()
-            if not cust_name.strip():
-                st.error('Name is required.')
-            else:
-                insert_data('customers', {
-                    'name': cust_name.strip(),
-                    'org_no': cust_org,
-                    'email': cust_email,
-                    'phone': cust_phone,
-                    'billing_address': bill,
-                    'delivery_address': deliver,
-                    'status': cust_status,
-                    'notes': notes,
-                })
-                st.success('✅ Customer added.')
-                st.rerun()
 
-        st.markdown('---')
-        if customers_df is None or customers_df.empty:
-            st.info('No customers yet.')
-        else:
-            c_id = _col(customers_df, 'id_customer', 'id')
-            c_name = _col(customers_df, 'name')
-            view = customers_df.copy()
-            cols = [c for c in view.columns if c not in ('created_date',)]
-            st.dataframe(view[cols], use_container_width=True)
+@st.fragment
+def event_form(v):
+    by = {r["id_event"]: r for r in v.sort_values("start_date").to_dict("records")}
+    i = pick("Add or edit an event", [None, *by], "ev_sel", lambda x: "New event" if x is None else f"{day(by[x]['start_date'])}, {by[x]['title']}")
+    r, k = by.get(i, {}), f"ev_{i}_{st.session_state.get('ev_n', 0)}"
+    types = list(dict.fromkeys([*EVENT_TYPES, *([r["event_type"]] if r.get("event_type") else [])]))
+    c = st.columns([2, 1.2, 1])
+    ti = c[0].text_input("Title", r.get("title", ""), key=f"{k}_t")
+    ty = c[1].selectbox("Type", types, index=types.index(r["event_type"]) if r.get("event_type") else 0, key=f"{k}_y")
+    d = c[2].date_input("Date", as_date(r.get("start_date"), today()), key=f"{k}_d")
+    c = st.columns([2, 1.2, 1])
+    eq = T("equipment")["name"].tolist()
+    cur = [x.strip() for x in txt(r.get("equipment")).split(",") if x.strip()]
+    e = c[0].multiselect("Equipment", list(dict.fromkeys([*eq, *cur])), cur, key=f"{k}_e")
+    rep, until = "Never", d
+    if not i:
+        rep = c[1].selectbox("Repeat", ["Never", "Daily", "Weekly", "Monthly"], key=f"{k}_r")
+        if rep != "Never":
+            until = c[2].date_input("Until", d + timedelta(days={"Daily": 14, "Weekly": 84, "Monthly": 183}[rep]), key=f"{k}_u_{rep}")
+    notes = st.text_area("Notes", r.get("notes", ""), key=f"{k}_n", height=70)
+    days = occurrences(d, rep, until)
+    with st.container(horizontal=True):
+        if st.button("Save event" if i or len(days) == 1 else f"Add {len(days)} events", type="primary", key=f"{k}_go"):
+            def save():
+                if not ti.strip():
+                    raise UserError("Give the event a title.")
+                base = {"title": ti.strip(), "event_type": ty, "equipment": ", ".join(e), "notes": notes}
+                with tx() as t:
+                    if i:
+                        span = (as_date(r["end_date"], as_date(r["start_date"])) - as_date(r["start_date"])) if as_date(r["start_date"]) else timedelta(0)
+                        t.update("calendar_events", i, {**base, "start_date": d, "end_date": d + span})
+                        if r["event_type"] == "Production" and r["batch_id"] in set(T("production_batches")["id_batch"]):
+                            t.update("production_batches", r["batch_id"], {"planned_date": d})
+                    else:
+                        t.insert_many("calendar_events", [{**base, "start_date": x, "end_date": x, "batch_id": "", "created_by": t.user} for x in days])
+            act(save, f"{ti} saved.", lambda _: st.session_state.update(ev_n=st.session_state.get("ev_n", 0) + 1))
+        if i and confirm("Delete event", f"Delete {r['title']}?", f"{k}_x", "Delete", icon=":material/delete:"):
+            def rm():
+                with tx() as t:
+                    t.delete("calendar_events", i)
+            act(rm, "Event deleted.")
 
-            if can_write() and c_id and c_name:
-                st.markdown('#### Edit customer')
-                recs = view.sort_values(c_name).to_dict('records')
-                sel = st.selectbox('Select', recs, format_func=lambda r: f"{r.get(c_name,'')} (#{r.get(c_id,'')})")
-                with st.form('customer_edit', clear_on_submit=False):
-                    n = st.text_input('Name', value=_safe_str(sel.get(c_name)))
-                    org = st.text_input('Org no', value=_safe_str(sel.get('org_no')))
-                    email = st.text_input('Email', value=_safe_str(sel.get('email')))
-                    phone = st.text_input('Phone', value=_safe_str(sel.get('phone')))
-                    status = st.selectbox('Status', ['Active','Inactive'], index=0 if _safe_str(sel.get('status','Active'))!='Inactive' else 1)
-                    bill = st.text_area('Billing address', value=_safe_str(sel.get('billing_address')), height=80)
-                    deliver = st.text_area('Delivery address', value=_safe_str(sel.get('delivery_address')), height=80)
-                    notes = st.text_area('Notes', value=_safe_str(sel.get('notes')), height=80)
-                    save = st.form_submit_button('Save changes', type='primary', use_container_width=True)
 
-                if save:
-                    require_admin_action()
-                    update_data('customers', {
-                        'name': n.strip(),
-                        'org_no': org,
-                        'email': email,
-                        'phone': phone,
-                        'billing_address': bill,
-                        'delivery_address': deliver,
-                        'status': status,
-                        'notes': notes,
-                    }, f"{c_id} = :id", {'id': int(sel.get(c_id))})
-                    st.success('✅ Updated.')
-                    st.rerun()
-
-    with tab_new:
-        st.subheader('Create order')
-        if not can_write():
-            st.warning('You are in visualization mode. To create orders, sign in as admin and turn off visualization mode.')
-
-        # Options
-        dep_name_col = _col(deposits_df, 'name')
-        dep_id_col = _col(deposits_df, 'id_deposit', 'id')
-        cust_name_col = _col(customers_df, 'name')
-        cust_id_col = _col(customers_df, 'id_customer', 'id')
-
-        prod_name_col = _col(products_df, 'name')
-        prod_id_col = _col(products_df, 'id_composite', 'id')
-        prod_unit_col = _col(products_df, 'output_unit')
-
-        dep_records = deposits_df[deposits_df.get('status','Active')!='Inactive'].to_dict('records') if deposits_df is not None and not deposits_df.empty else []
-        cust_records = customers_df[customers_df.get('status','Active')!='Inactive'].to_dict('records') if customers_df is not None and not customers_df.empty else []
-
-        if not dep_records:
-            st.info('Add at least one deposit first.')
-        if not cust_records:
-            st.info('Add at least one customer first.')
-
-        # Stable labels for selectboxes (avoid dict objects as options)
-        dep_label_to_rec = {}
-        dep_labels = []
-        if dep_records and dep_id_col and dep_name_col:
-            for r in dep_records:
-                lab = f"{_safe_str(r.get(dep_name_col))} (#{_safe_str(r.get(dep_id_col))})"
-                dep_labels.append(lab)
-                dep_label_to_rec[lab] = r
-
-        cust_label_to_rec = {}
-        cust_labels = []
-        if cust_records and cust_id_col and cust_name_col:
-            for r in cust_records:
-                lab = f"{_safe_str(r.get(cust_name_col))} (#{_safe_str(r.get(cust_id_col))})"
-                cust_labels.append(lab)
-                cust_label_to_rec[lab] = r
-
-        product_label_to_row = {}
-        product_labels = []
-        if products_df is not None and (not products_df.empty) and prod_name_col and prod_id_col:
-            for _, r in products_df.sort_values(prod_name_col).iterrows():
-                name = _safe_str(r.get(prod_name_col))
-                pid = _safe_str(r.get(prod_id_col))
-                unit = _safe_str(r.get(prod_unit_col) or 'unit')
-                lab = f"{name} [{unit}] (#{pid})"
-                product_labels.append(lab)
-                product_label_to_row[lab] = r
-
-        def _reset_order_form():
-            # Header
-            for k in [
-                'so_customer_label', 'so_deposit_label', 'so_order_date', 'so_delivery_date',
-                'so_currency', 'so_notes'
-            ]:
-                st.session_state.pop(k, None)
-            # Lines
-            count = int(st.session_state.get('so_line_count', 1) or 1)
-            for i in range(max(count, 1)):
-                for k in [f'so_prod_{i}', f'so_qty_{i}', f'so_price_{i}']:
-                    st.session_state.pop(k, None)
-            st.session_state['so_line_count'] = 1
-
-        st.markdown('---')
-        st.markdown('### Order header')
-        h1, h2, h3, h4 = st.columns(4)
-        with h1:
-            cust_label = st.selectbox('Customer*', [''] + cust_labels, key='so_customer_label')
-        with h2:
-            dep_label = st.selectbox('Deposit*', [''] + dep_labels, key='so_deposit_label')
-        with h3:
-            order_date = st.date_input('Order date', value=st.session_state.get('so_order_date', date.today()), key='so_order_date')
-        with h4:
-            delivery_date = st.date_input('Delivery date', value=st.session_state.get('so_delivery_date', date.today()), key='so_delivery_date')
-
-        h5, h6 = st.columns([1, 3])
-        with h5:
-            currency = st.selectbox('Currency', ['NOK', 'EUR', 'USD'], index=0, key='so_currency')
-        with h6:
-            notes = st.text_area('Notes', height=80, key='so_notes')
-
-        st.markdown('---')
-        st.subheader('🧾 Items')
-
-        # Dynamic line items (similar to Recipes -> Ingredients)
-        st.session_state.setdefault('so_line_count', 1)
-
-        line_items = []
-
-        for i in range(int(st.session_state.get('so_line_count', 1) or 1)):
-            st.write(f"**Item {i+1}**")
-            col1, col2, col3, col4 = st.columns([4, 2, 2, 1])
-
-            with col1:
-                prod_label = st.selectbox(
-                    'Product',
-                    [''] + product_labels,
-                    key=f'so_prod_{i}',
-                )
-
-                # Stock hint (when deposit + product selected)
-                if prod_label and dep_label:
-                    try:
-                        prow = product_label_to_row.get(prod_label)
-                        dep_rec = dep_label_to_rec.get(dep_label)
-                        if prow is not None and dep_rec is not None:
-                            pid = int(float(prow.get(prod_id_col)))
-                            warehouse = _safe_str(dep_rec.get(dep_name_col))
-                            avail = _available_units(pid, warehouse)
-                            st.caption(f"Available in deposit: {avail:g} units")
-                            # Warn if product is not available in this deposit
-                            if avail <= 0:
-                                st.warning("⚠️ This item has no stock in the selected warehouse. You can add it to the order, but you won’t be able to issue/consume it from this warehouse until stock is available.")
-                    except Exception:
-                        pass
-
-            with col2:
-                qty = st.number_input('Quantity', min_value=0.0, value=float(st.session_state.get(f'so_qty_{i}', 0.0) or 0.0), step=1.0, key=f'so_qty_{i}')
-
-                # Warn if quantity exceeds available stock (when deposit + product selected)
-                if prod_label and dep_label and qty > 0:
-                    try:
-                        prow = product_label_to_row.get(prod_label)
-                        dep_rec = dep_label_to_rec.get(dep_label)
-                        if prow is not None and dep_rec is not None:
-                            pid = int(float(prow.get(prod_id_col)))
-                            warehouse = _safe_str(dep_rec.get(dep_name_col))
-                            avail = _available_units(pid, warehouse)
-                            if qty > avail + 1e-9:
-                                st.warning(f"⚠️ Requested quantity ({qty:g}) is greater than available stock ({avail:g}) in this warehouse.")
-                    except Exception:
-                        pass
-
-            with col3:
-                unit_price = st.number_input('Unit price', min_value=0.0, value=float(st.session_state.get(f'so_price_{i}', 0.0) or 0.0), step=1.0, format='%.2f', key=f'so_price_{i}')
-
-                if prod_label and qty > 0:
-                    st.write(f"**Line total:** {(qty * unit_price):.2f} {currency}")
-
-            with col4:
-                if i > 0:
-                    if st.button('🗑️', key=f'so_remove_{i}'):
-                        # Remove the last line (simple + predictable)
-                        st.session_state['so_line_count'] = max(1, int(st.session_state.get('so_line_count', 1)) - 1)
-                        st.rerun()
-
-            if prod_label and qty > 0:
-                prow = product_label_to_row.get(prod_label)
-                pname = _safe_str(prow.get(prod_name_col)) if prow is not None else prod_label
-                unit = _safe_str(prow.get(prod_unit_col) or 'unit') if prow is not None else 'unit'
-                line_items.append({
-                    'product_label': prod_label,
-                    'product_name': pname,
-                    'product_id': int(float(prow.get(prod_id_col))) if (prow is not None and prod_id_col) else None,
-                    'unit': unit,
-                    'quantity': float(qty),
-                    'unit_price': float(unit_price),
-                    'line_total': float(qty * unit_price),
-                })
-
-        if st.button('➕ Add another product', key='so_add_line'):
-            st.session_state['so_line_count'] = int(st.session_state.get('so_line_count', 1) or 1) + 1
-            st.rerun()
-
-        subtotal_preview = float(sum(li['line_total'] for li in line_items) or 0.0)
-        st.caption(f"Subtotal preview: {subtotal_preview:.2f} {currency}")
-
-        a1, a2 = st.columns([2, 1])
-        with a1:
-            create = st.button('Create order', type='primary', use_container_width=True, key='so_create_btn')
-        with a2:
-            if st.button('Reset form', use_container_width=True, key='so_reset_btn'):
-                _reset_order_form()
-                st.rerun()
-
-        if create:
-            require_admin_action()
-
-            if not cust_label or not dep_label:
-                st.error('Customer and deposit are required.')
-                # st.stop()  # disabled
-            if not line_items:
-                st.error('Add at least one item (product + quantity).')
-                # st.stop()  # disabled
-
-            cust = cust_label_to_rec.get(cust_label)
-            dep = dep_label_to_rec.get(dep_label)
-            cust_id = int(cust.get(cust_id_col)) if (cust and cust_id_col and cust.get(cust_id_col) is not None) else None
-            cust_name = _safe_str(cust.get(cust_name_col)) if (cust and cust_name_col) else ''
-            dep_id = int(dep.get(dep_id_col)) if (dep and dep_id_col and dep.get(dep_id_col) is not None) else None
-            dep_name = _safe_str(dep.get(dep_name_col)) if (dep and dep_name_col) else ''
-
-            # Order number
-            try:
-                next_id = 1
-                if orders_df is not None and not orders_df.empty:
-                    oid = _col(orders_df, 'id_sales_order', 'id')
-                    if oid:
-                        next_id = int(pd.to_numeric(orders_df[oid], errors='coerce').max() or 0) + 1
-                order_no = f"SO-{date.today().strftime('%Y%m%d')}-{next_id:04d}"
-            except Exception:
-                order_no = f"SO-{date.today().strftime('%Y%m%d')}-{int(datetime.utcnow().timestamp())%100000:05d}"
-
-            subtotal = float(sum(li['line_total'] for li in line_items) or 0.0)
-
-            order_id = insert_data('sales_orders', {
-                'order_no': order_no,
-                'order_date': order_date,
-                'delivery_date': delivery_date,
-                'customer_id': cust_id,
-                'customer_name': cust_name,
-                'deposit_id': dep_id,
-                'deposit_name': dep_name,
-                'status': 'Draft',
-                'currency': currency,
-                'subtotal': subtotal,
-                'total': subtotal,
-                'notes': notes,
-                'created_by': st.session_state.get('auth_user', 'admin'),
-            })
-
-            for li in line_items:
-                insert_data('sales_order_items', {
-                    'sales_order_id': int(order_id) if order_id is not None else None,
-                    'product_id': li.get('product_id'),
-                    'product_name': li.get('product_name'),
-                    'quantity': li.get('quantity'),
-                    'unit': li.get('unit', 'unit'),
-                    'unit_price': li.get('unit_price'),
-                    'line_total': li.get('line_total'),
-                })
-
-            st.success(f"✅ Order created: {order_no}")
-            _reset_order_form()
-            st.rerun()
-
-    with tab_list:
-        st.subheader('Orders list')
-        if orders_df is None or orders_df.empty:
-            st.info('No orders yet.')
-        else:
-            oid = _col(orders_df, 'id_sales_order', 'id')
-            ono = _col(orders_df, 'order_no')
-            ocust = _col(orders_df, 'customer_name')
-            odep = _col(orders_df, 'deposit_name')
-            ostatus = _col(orders_df, 'status')
-            ototal = _col(orders_df, 'total')
-
-            f1, f2, f3 = st.columns(3)
-            with f1:
-                status_filter = st.selectbox('Status', ['All'] + sorted(list(set([_safe_str(s) for s in orders_df[ostatus].dropna().tolist()]))) if ostatus else ['All'], index=0)
-            with f2:
-                cust_filter = st.selectbox('Customer', ['All'] + sorted(list(set([_safe_str(s) for s in orders_df[ocust].dropna().tolist()]))) if ocust else ['All'], index=0)
-            with f3:
-                dep_filter = st.selectbox('Deposit', ['All'] + sorted(list(set([_safe_str(s) for s in orders_df[odep].dropna().tolist()]))) if odep else ['All'], index=0)
-
-            view = orders_df.copy()
-            if ostatus and status_filter != 'All':
-                view = view[view[ostatus].astype(str) == status_filter]
-            if ocust and cust_filter != 'All':
-                view = view[view[ocust].astype(str) == cust_filter]
-            if odep and dep_filter != 'All':
-                view = view[view[odep].astype(str) == dep_filter]
-
-            show_cols = [c for c in [ono, 'order_date', 'delivery_date', ocust, odep, ostatus, ototal] if c and c in view.columns]
-            st.dataframe(view[show_cols].sort_values(view.columns[0], ascending=False), use_container_width=True)
-
-            # Select order to view details
-            recs = view.sort_values(oid or view.columns[0], ascending=False).to_dict('records')
-            sel = st.selectbox('Open order', recs, format_func=lambda r: f"{_safe_str(r.get(ono) or r.get(oid))} — {_safe_str(r.get(ocust))} ({_safe_str(r.get(ostatus))})")
-
-            order_id = int(sel.get(oid)) if oid else None
-            lines = pd.DataFrame()
-            if items_df is not None and not items_df.empty and order_id is not None:
-                sid = _col(items_df, 'sales_order_id')
-                if sid:
-                    lines = items_df[items_df[sid].astype(float) == float(order_id)].copy()
-
-            st.markdown('---')
-            st.markdown(f"### {_safe_str(sel.get(ono) or ('Order #' + str(order_id))) }")
-            st.caption(f"Customer: {_safe_str(sel.get(ocust))} | Deposit: {_safe_str(sel.get(odep))} | Status: {_safe_str(sel.get(ostatus))}")
-
-            if lines is None or lines.empty:
-                st.info('No items.')
-            else:
-                pcol = _col(lines, 'product_name')
-                qcol = _col(lines, 'quantity')
-                ucol = _col(lines, 'unit')
-                upcol = _col(lines, 'unit_price')
-                ltcol = _col(lines, 'line_total')
-                disp_cols = [c for c in [pcol, qcol, ucol, upcol, ltcol] if c]
-                st.dataframe(lines[disp_cols], use_container_width=True)
-
-            # PDF
-            cust_row = None
-            dep_row = None
-            try:
-                if customers_df is not None and not customers_df.empty:
-                    cid = _col(customers_df, 'id_customer', 'id')
-                    if cid and sel.get('customer_id') is not None:
-                        m = customers_df[customers_df[cid].astype(float) == float(sel.get('customer_id'))]
-                        cust_row = m.iloc[0].to_dict() if not m.empty else None
-                if deposits_df is not None and not deposits_df.empty:
-                    did = _col(deposits_df, 'id_deposit', 'id')
-                    if did and sel.get('deposit_id') is not None:
-                        m = deposits_df[deposits_df[did].astype(float) == float(sel.get('deposit_id'))]
-                        dep_row = m.iloc[0].to_dict() if not m.empty else None
-            except Exception:
-                pass
-
-            pdf_bytes = _generate_order_pdf(sel, lines, cust_row, dep_row)
-            fname = f"order_{_safe_str(sel.get(ono) or order_id)}.pdf".replace(' ', '_')
-            st.download_button('📄 Download Order Confirmation (PDF)', data=pdf_bytes, file_name=fname, mime='application/pdf', use_container_width=True)
-
-            # Admin actions
+def cal_tasks():
+    df = T("tasks")
+    done = st.toggle("Show finished tasks", key="tk_done")
+    v = df if done else df[df["status"] != "Done"]
+    rank = {"High": 0, "Medium": 1, "Low": 2}
+    v = v.assign(p=v["priority"].map(rank)).sort_values(["due_date", "p"])
+    if v.empty:
+        st.caption("No open tasks.")
+    for r in v.to_dict("records"):
+        with st.container(border=True, horizontal=True, vertical_alignment="center"):
+            d = as_date(r["due_date"])
+            late = d and d < today() and r["status"] != "Done"
+            st.markdown(f"**{r['title']}**" + (f", {r['equipment']}" if r["equipment"] else "") + f"  \n{':red[Late since ' + day(d) + ']' if late else 'Due ' + day(d)}. {r['priority']} priority. {r['description']}", width="stretch")
             if can_write():
-                st.markdown('---')
-                st.subheader('Admin actions')
-                a1, a2, a3 = st.columns(3)
-
-                with a1:
-                    if st.button('✅ Confirm order', use_container_width=True):
-                        require_admin_action()
-                        update_data('sales_orders', {
-                            'status': 'Confirmed',
-                            'confirmed_date': date.today(),
-                        }, f"{oid} = :id", {'id': order_id})
-                        st.success('Confirmed.')
-                        st.rerun()
-
-                with a2:
-                    if st.button('🚚 Fulfill (dispatch + stock out)', use_container_width=True):
-                        require_admin_action()
-                        # stock check
-                        warehouse = _safe_str(sel.get(odep))
-                        insufficient = []
-                        if lines is not None and not lines.empty:
-                            pidc = _col(lines, 'product_id')
-                            pnc = _col(lines, 'product_name')
-                            qc = _col(lines, 'quantity')
-                            for _, r in lines.iterrows():
-                                try:
-                                    pid = int(float(r.get(pidc))) if pidc and r.get(pidc) is not None else None
-                                except Exception:
-                                    pid = None
-                                pname = _safe_str(r.get(pnc))
-                                qty = float(r.get(qc) or 0)
-                                if pid is None:
-                                    # fall back: try map by name
-                                    if products_df is not None and not products_df.empty and prod_name_col and prod_id_col:
-                                        m = products_df[products_df[prod_name_col].astype(str) == pname]
-                                        if not m.empty:
-                                            pid = int(m.iloc[0][prod_id_col])
-                                if pid is None:
-                                    insufficient.append((pname, qty, 0.0))
-                                    continue
-                                avail = _available_units(pid, warehouse)
-                                if qty > avail + 1e-9:
-                                    insufficient.append((pname, qty, avail))
-
-                        if insufficient:
-                            msg = "\n".join([f"- {n}: need {q:g}, available {a:g}" for n, q, a in insufficient])
-                            st.error("Insufficient stock in this deposit:\n" + msg)
-                        else:
-                            # stock out via negative rows
-                            warehouse = _safe_str(sel.get(odep))
-                            pidc = _col(lines, 'product_id')
-                            pnc = _col(lines, 'product_name')
-                            qc = _col(lines, 'quantity')
-                            for _, r in lines.iterrows():
-                                pid = None
-                                try:
-                                    pid = int(float(r.get(pidc))) if pidc and r.get(pidc) is not None else None
-                                except Exception:
-                                    pid = None
-                                pname = _safe_str(r.get(pnc))
-                                qty = float(r.get(qc) or 0)
-                                if pid is None:
-                                    if products_df is not None and not products_df.empty and prod_name_col and prod_id_col:
-                                        m = products_df[products_df[prod_name_col].astype(str) == pname]
-                                        if not m.empty:
-                                            pid = int(m.iloc[0][prod_id_col])
-                                insert_data('composite_inventory', {
-                                    'composite_id': pid,
-                                    'composite_name': pname,
-                                    'warehouse': warehouse,
-                                    'quantity_units': -float(qty),
-                                    'movement_date': pd.to_datetime(date.today(), utc=True),
-                                    'reason': 'Order Fulfillment',
-                                    'notes': f"Order { _safe_str(sel.get(ono) or order_id) }",
-                                })
-
-                            update_data('sales_orders', {
-                                'status': 'Fulfilled',
-                                'fulfilled_date': date.today(),
-                            }, f"{oid} = :id", {'id': order_id})
-                            st.success('Fulfilled and stock updated.')
-                            st.rerun()
-
-                with a3:
-                    if st.button('🛑 Cancel order', use_container_width=True):
-                        require_admin_action()
-                        update_data('sales_orders', {
-                            'status': 'Cancelled',
-                        }, f"{oid} = :id", {'id': order_id})
-                        st.success('Cancelled.')
-                        st.rerun()
-
-
-elif page == "Purchases":
-    st.title("🛒 Purchases & Inventory Management")
-    
-    # Tabs para Purchases
-    tab_new, tab_history, tab_suppliers, tab_reports = st.tabs([
-        "🛍️ New Purchase",
-        "📜 Purchase History",
-        "🏭 Suppliers",
-        "📊 Reports & Analytics"
-    ])
-    
-    with tab_new:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("🧾 Record Purchase (by Order)")
-        st.caption(
-            "Supplier + order number first, then add multiple items. "
-            "The *freight total* is automatically allocated per unit across all items and included in the effective unit cost."
-        )
-
-        ingredients_df = data.get("ingredients", pd.DataFrame())
-        suppliers_df = data.get("suppliers", pd.DataFrame())
-
-        # --- Header ---
-        col_h1, col_h2, col_h3 = st.columns(3)
-        with col_h1:
-            transaction_type = st.selectbox(
-                "Transaction Type*",
-                ["Purchase", "Return", "Adjustment", "Sample", "Other"],
-                key="po_type",
-            )
-        with col_h2:
-            supplier_options = (
-                suppliers_df["name"].dropna().astype(str).tolist() if not suppliers_df.empty else []
-            )
-
-            supplier = st.selectbox(
-                "Supplier*",
-                ["Select Supplier"] + supplier_options,
-                key="po_supplier",
-            )
-
-            # Supplier management happens through Purchases
-            if st.button("➕ Add new supplier", key="po_add_supplier_btn", use_container_width=True):
-                st.session_state["po_show_add_supplier"] = True
-
-            if st.session_state.get("po_show_add_supplier"):
-                st.markdown("**Add new supplier**")
-                with st.form("po_add_supplier_form", clear_on_submit=True):
-                    sup_name = st.text_input("Supplier Name*", key="po_new_sup_name")
-                    contact_person = st.text_input("Contact Person", key="po_new_sup_contact")
-                    email = st.text_input("Email", key="po_new_sup_email")
-                    phone = st.text_input("Phone", key="po_new_sup_phone")
-                    notes = st.text_area("Notes", key="po_new_sup_notes")
-                    submitted = st.form_submit_button("Save supplier", type="primary", use_container_width=True)
-
-                if submitted:
-                    if not sup_name:
-                        st.error("Supplier name is required!")
-                    else:
-                        # If supplier already exists, just select it
-                        if suppliers_df is not None and not suppliers_df.empty and (suppliers_df["name"].astype(str).str.lower() == str(sup_name).lower()).any():
-                            # Pick the canonical stored name
-                            canonical = suppliers_df.loc[
-                                suppliers_df["name"].astype(str).str.lower() == str(sup_name).lower(),
-                                "name",
-                            ].iloc[0]
-                            st.session_state["po_supplier"] = str(canonical)
-                        else:
-                            insert_data(
-                                "suppliers",
-                                {
-                                    "name": sup_name,
-                                    "contact_person": contact_person,
-                                    "email": email,
-                                    "phone": phone,
-                                    "notes": notes,
-                                },
-                            )
-                            st.session_state["po_supplier"] = str(sup_name)
-
-                        st.session_state["po_show_add_supplier"] = False
-                        data = get_all_data()
-                        st.success(f"✅ Supplier '{sup_name}' added!")
-                        st.rerun()
-
-                if st.button("Cancel", key="po_cancel_add_supplier", use_container_width=True):
-                    st.session_state["po_show_add_supplier"] = False
-                    st.rerun()
-        with col_h3:
-
-            order_number = st.text_input("Order / Purchase Number", key="po_order_number")
-
-        col_h4, col_h5 = st.columns(2)
-        with col_h4:
-            po_date = st.date_input("Purchase Date", datetime.now().date(), key="po_date")
-        with col_h5:
-            freight_total = st.number_input(
-                "Freight Total",
-                min_value=0.0,
-                value=0.0,
-                step=0.01,
-                format="%.2f",
-                disabled=(transaction_type != "Purchase"),
-                key="po_freight_total",
-            )
-        notes = st.text_area("Notes", placeholder="Any additional notes for this order…", key="po_notes")
-
-        st.markdown("---")
-        st.subheader("🧺 Items")
-
-        if ingredients_df.empty:
-            st.warning("⚠️ No ingredients available. Please add ingredients first.")
-        else:
-            # Filter ingredients by supplier relationship
-            eligible_df = ingredients_df.copy()
-
-            if supplier and supplier != "Select Supplier" and not suppliers_df.empty:
-                # Try to resolve supplier id from suppliers table
-                id_col = "id_supplier" if "id_supplier" in suppliers_df.columns else ("id" if "id" in suppliers_df.columns else None)
-                supplier_id = None
-                if id_col:
-                    try:
-                        supplier_id = int(
-                            suppliers_df.loc[suppliers_df["name"].astype(str) == str(supplier), id_col].iloc[0]
-                        )
-                    except Exception:
-                        supplier_id = None
-
-                # Backward-compatible matching: supplier_id OR supplier_name OR legacy supplier text
-                mask = pd.Series([False] * len(eligible_df), index=eligible_df.index)
-
-                if supplier_id is not None and "supplier_id" in eligible_df.columns:
-                    try:
-                        mask = mask | (eligible_df["supplier_id"].astype(object) == supplier_id)
-                        mask = mask | (eligible_df["supplier_id"].astype(str) == str(supplier_id))
-                    except Exception:
-                        pass
-
-                if "supplier_name" in eligible_df.columns:
-                    try:
-                        mask = mask | (eligible_df["supplier_name"].astype(str).str.lower() == str(supplier).lower())
-                    except Exception:
-                        pass
-
-                if "supplier" in eligible_df.columns:
-                    try:
-                        mask = mask | (eligible_df["supplier"].astype(str).str.lower() == str(supplier).lower())
-                    except Exception:
-                        pass
-
-                eligible_df = eligible_df[mask]
-
-            if supplier and supplier != "Select Supplier" and eligible_df.empty:
-                st.warning("⚠️ This supplier has no linked ingredients yet. Add ingredients and link them to this supplier first.")
-
-            ingredient_options = sorted(eligible_df["name"].dropna().astype(str).tolist())
-
-            # UI-only labels: show Manufacturer — Name in ingredient dropdowns
-            ing_label_map = _ingredient_name_label_map(ingredients_df)
-
-            # --- Items entry (Add items + real dropdowns) ---
-            # We avoid st.data_editor here because in some Streamlit versions the SelectboxColumn
-            # can behave like a plain text input, which breaks the ‘pick from list’ workflow.
-            unit_by_name = {}
-            try:
-                if ingredients_df is not None and not ingredients_df.empty and "name" in ingredients_df.columns:
-                    unit_col = None
-                    for c in ["unit", "uom", "Unit", "UOM"]:
-                        if c in ingredients_df.columns:
-                            unit_col = c
-                            break
-                    if unit_col:
-                        unit_by_name = dict(
-                            zip(
-                                ingredients_df["name"].astype(str).tolist(),
-                                ingredients_df[unit_col].astype(str).fillna("").tolist(),
-                            )
-                        )
-            except Exception:
-                unit_by_name = {}
-
-            if "po_items" not in st.session_state:
-                st.session_state.po_items = [
-                    {"Ingredient": "", "Quantity": 0.0, "Unit": "", "Unit Price": 0.0}
-                ]
-
-            add_col, _ = st.columns([1, 5])
-            with add_col:
-                if st.button("➕ Add item", use_container_width=True, key="po_add_item_btn"):
-                    st.session_state.po_items.append(
-                        {"Ingredient": "", "Quantity": 0.0, "Unit": "", "Unit Price": 0.0}
-                    )
-
-            # Render item rows
-            rows_to_remove = []
-            for i, row in enumerate(list(st.session_state.po_items)):
-                c1, c2, c3, c4, c5 = st.columns([5, 2, 2, 2, 1])
-
-                # Ingredient dropdown
-                current_ing = str(row.get("Ingredient", "") or "")
-                ing_options = [""] + ingredient_options
-                try:
-                    ing_idx = ing_options.index(current_ing) if current_ing in ing_options else 0
-                except Exception:
-                    ing_idx = 0
-                with c1:
-                    ing_val = st.selectbox(
-                        "Ingredient",
-                        ing_options,
-                        index=ing_idx,
-                        format_func=lambda x: ing_label_map.get(str(x), str(x)) if str(x) else "",
-                        key=f"po_item_ing_{i}",
-                        label_visibility="collapsed",
-                    )
-
-                # Quantity
-                with c2:
-                    qty_val = st.number_input(
-                        "Quantity",
-                        min_value=0.0,
-                        value=float(row.get("Quantity", 0.0) or 0.0),
-                        step=0.1,
-                        format="%.3f",
-                        key=f"po_item_qty_{i}",
-                        label_visibility="collapsed",
-                    )
-
-                # Unit (auto from ingredient registry; read-only unless missing)
-                unit_val = str(unit_by_name.get(str(ing_val), "") or "")
-                with c3:
-                    if ing_val and unit_val:
-                        st.text_input(
-                            "Unit",
-                            value=unit_val,
-                            disabled=True,
-                            key=f"po_item_unit_{i}",
-                            label_visibility="collapsed",
-                        )
-                    else:
-                        fallback_units = ["", "kg", "g", "lb", "oz", "L", "mL", "unit"]
-                        unit_val = st.selectbox(
-                            "Unit",
-                            fallback_units,
-                            index=fallback_units.index(str(row.get("Unit", "") or ""))
-                            if str(row.get("Unit", "") or "") in fallback_units
-                            else 0,
-                            key=f"po_item_unit_sel_{i}",
-                            label_visibility="collapsed",
-                        )
-
-                # Unit price
-                with c4:
-                    price_val = st.number_input(
-                        "Unit Price",
-                        min_value=0.0,
-                        value=float(row.get("Unit Price", 0.0) or 0.0),
-                        step=0.01,
-                        format="%.2f",
-                        key=f"po_item_price_{i}",
-                        label_visibility="collapsed",
-                    )
-
-                # Remove row
-                with c5:
-                    if st.button("🗑️", key=f"po_item_rm_{i}"):
-                        rows_to_remove.append(i)
-
-                # Persist row values
-                st.session_state.po_items[i] = {
-                    "Ingredient": str(ing_val),
-                    "Quantity": float(qty_val),
-                    "Unit": str(unit_val),
-                    "Unit Price": float(price_val),
-                }
-
-            # Apply removals (reverse so indices don't shift)
-            for idx in sorted(rows_to_remove, reverse=True):
-                try:
-                    st.session_state.po_items.pop(idx)
-                except Exception:
-                    pass
-
-            # Build a dataframe for downstream preview/save logic
-            edited_items = pd.DataFrame(
-                st.session_state.po_items,
-                columns=["Ingredient", "Quantity", "Unit", "Unit Price"],
-            )
-
-            # --- Preview / freight allocation ---
-            items = edited_items.copy()
-            items = items.fillna({"Ingredient": "", "Quantity": 0.0, "Unit Price": 0.0})
-            items = items[(items["Ingredient"].astype(str).str.len() > 0) & (items["Quantity"] > 0)]
-
-            total_qty = float(items["Quantity"].sum()) if len(items) else 0.0
-            freight_per_unit = (float(freight_total) / total_qty) if (transaction_type == "Purchase" and total_qty > 0) else 0.0
-
-            preview_rows = []
-            for _, r in items.iterrows():
-                ing = str(r["Ingredient"])
-                qty = float(r["Quantity"])
-                unit_price = float(r["Unit Price"])
-                # Unit is sourced during entry (auto from ingredient registry when available)
-                unit = str(r.get("Unit", "") or "")
-                eff_unit_cost = unit_price + freight_per_unit
-                preview_rows.append(
-                    {
-                        "Ingredient": ing,
-                        "Quantity": qty,
-                        "Unit": unit,
-                        "Unit Price": unit_price,
-                        "Freight / Unit": freight_per_unit,
-                        "Effective Unit Cost": eff_unit_cost,
-                        "Line Total": qty * eff_unit_cost,
-                    }
-                )
-
-            if preview_rows:
-                preview_df = pd.DataFrame(preview_rows)
-
-                col_p1, col_p2, col_p3 = st.columns(3)
-                with col_p1:
-                    st.metric("Total Units", f"{total_qty:,.3f}")
-                with col_p2:
-                    st.metric("Freight / Unit", f"${freight_per_unit:,.4f}")
-                with col_p3:
-                    st.metric("Order Total", f"${preview_df['Line Total'].sum():,.2f}")
-
-                st.dataframe(preview_df, use_container_width=True, height=300)
-            else:
-                st.info("Add at least one item (Ingredient + Quantity) to preview the allocation.")
-
-            # --- Save ---
-            if st.button("💾 Record Purchase Order", type="primary", use_container_width=True, key="po_save_btn"):
-                if (not supplier) or (supplier == "Select Supplier"):
-                    st.error("Please select a supplier.")
-                elif not preview_rows:
-                    st.error("Please add at least one valid item.")
-                else:
-                    po_id = save_purchase_order_fast(
-                        transaction_type=transaction_type,
-                        supplier=supplier,
-                        order_number=order_number,
-                        po_date=po_date,
-                        freight_total=float(freight_total),
-                        notes=notes,
-                        recorded_by="User",
-                        preview_rows=preview_rows,
-                    )
-
-                    # Reset items UI
-                    st.session_state.po_items = [
-                        {"Ingredient": "", "Quantity": 0.0, "Unit": "", "Unit Price": 0.0}
-                    ]
-                    # Clear per-row widget state so the UI doesn't keep old values
-                    for k in list(st.session_state.keys()):
-                        if str(k).startswith("po_item_"):
-                            try:
-                                del st.session_state[k]
-                            except Exception:
-                                pass
-                    data = get_all_data()
-                    st.success(f"✅ Order saved! #{order_number if order_number else po_id}")
-                    st.rerun()
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_history:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📜 Purchase History")
-
-        # Prefer purchase-by-order tables
-        orders_df = data.get("purchase_orders", pd.DataFrame())
-        items_df = data.get("purchase_order_items", pd.DataFrame())
-        legacy_purchases_df = data.get("purchases", pd.DataFrame())
-
-        if not orders_df.empty and not items_df.empty:
-            # Build a line-level dataframe (items + header)
-            merged = items_df.merge(
-                orders_df,
-                left_on="purchase_order_id",
-                right_on="id_purchase_order",
-                how="left",
-                suffixes=("_item", ""),
-            )
-            merged["date"] = pd.to_datetime(merged["date"], errors="coerce")
-
-            # Filters
-            col_hist1, col_hist2, col_hist3 = st.columns(3)
-            with col_hist1:
-                hist_type = st.selectbox(
-                    "Transaction Type",
-                    ["All"] + sorted(merged["transaction_type"].dropna().unique().tolist()),
-                    key="hist_type_filter",
-                )
-            with col_hist2:
-                hist_ingredient = st.selectbox(
-                    "Ingredient",
-                    ["All"] + sorted(merged["ingredient"].dropna().unique().tolist()),
-                    key="hist_ing_filter_main",
-                )
-            with col_hist3:
-                hist_supplier = st.selectbox(
-                    "Supplier",
-                    ["All"] + sorted(merged["supplier"].dropna().unique().tolist()),
-                    key="hist_supplier_filter",
-                )
-
-            date_col1, date_col2 = st.columns(2)
-            with date_col1:
-                start_date = st.date_input(
-                    "Start Date",
-                    datetime.now().date() - timedelta(days=30),
-                    key="hist_start_date",
-                )
-            with date_col2:
-                end_date = st.date_input(
-                    "End Date",
-                    datetime.now().date(),
-                    key="hist_end_date",
-                )
-
-            filtered = merged.copy()
-            if pd.notna(filtered["date"]).any():
-                filtered = filtered[
-                    (filtered["date"] >= pd.Timestamp(start_date))
-                    & (filtered["date"] <= pd.Timestamp(end_date) + pd.Timedelta(days=1))
-                ]
-            if hist_type != "All":
-                filtered = filtered[filtered["transaction_type"] == hist_type]
-            if hist_ingredient != "All":
-                filtered = filtered[filtered["ingredient"] == hist_ingredient]
-            if hist_supplier != "All":
-                filtered = filtered[filtered["supplier"] == hist_supplier]
-
-            # Stats
-            st.markdown("---")
-            st.subheader("📊 Summary Statistics")
-            col_stat1, col_stat2, col_stat3, col_stat4 = st.columns(4)
-            with col_stat1:
-                total_orders = filtered["purchase_order_id"].nunique()
-                st.metric("Total Orders", int(total_orders))
-            with col_stat2:
-                total_lines = len(filtered)
-                st.metric("Total Line Items", int(total_lines))
-            with col_stat3:
-                total_quantity = float(filtered["quantity"].sum()) if "quantity" in filtered.columns else 0.0
-                st.metric("Total Quantity", f"{total_quantity:,.3f}")
-            with col_stat4:
-                total_cost = float(filtered["total_cost"].sum()) if "total_cost" in filtered.columns else 0.0
-                st.metric("Total Cost", f"${total_cost:,.2f}")
-
-            st.markdown("---")
-            st.subheader("🧾 Orders")
-
-            # Order summary table
-            order_summary = (
-                filtered.groupby(["purchase_order_id", "date", "transaction_type", "supplier", "order_number", "freight_total"], dropna=False)
-                .agg(
-                    items=("ingredient", "count"),
-                    order_total=("total_cost", "sum"),
-                )
-                .reset_index()
-            )
-            order_summary["date"] = pd.to_datetime(order_summary["date"], errors="coerce").dt.date
-            order_summary = order_summary.sort_values(by=["date", "purchase_order_id"], ascending=False)
-
-            st.dataframe(
-                order_summary.rename(
-                    columns={
-                        "purchase_order_id": "Order ID",
-                        "date": "Date",
-                        "transaction_type": "Type",
-                        "supplier": "Supplier",
-                        "order_number": "Order #",
-                        "freight_total": "Freight Total",
-                        "items": "# Items",
-                        "order_total": "Order Total",
-                    }
-                ),
-                use_container_width=True,
-                height=280,
-            )
-
-
-            # Quick drill-down: pick an order and see all items that impacted stock in that entry
-            st.markdown("### 🔎 Open an order")
-            if order_summary is not None and not order_summary.empty:
-                order_recs = order_summary.to_dict("records")
-                def _po_label(r):
-                    try:
-                        dtv = r.get("date", "")
-                        dtv = str(dtv)[:10] if dtv is not None else ""
-                    except Exception:
-                        dtv = ""
-                    sup = str(r.get("supplier", "") or "")
-                    on = str(r.get("order_number", "") or r.get("purchase_order_id", ""))
-                    oid0 = r.get("purchase_order_id", "")
-                    typ = str(r.get("transaction_type", "") or "")
-                    return f"{dtv} • {sup} • #{on} • {typ} (ID {oid0})"
-
-                sel_order = st.selectbox(
-                    "Select an order to view its items",
-                    options=order_recs,
-                    format_func=_po_label,
-                    key="po_open_order_select",
-                )
-                sel_oid = int(sel_order.get("purchase_order_id") or 0)
-
-                sub = filtered[filtered["purchase_order_id"] == sel_oid].copy()
-                if sub is None or sub.empty:
-                    st.info("No line items found for this order.")
-                else:
-                    # Show the exact items that were added/removed in that order
-                    show_cols = [c for c in ["ingredient", "quantity", "unit", "unit_price", "freight_per_unit", "effective_unit_cost", "total_cost"] if c in sub.columns]
-                    st.dataframe(sub[show_cols].reset_index(drop=True), use_container_width=True, height=260)
-            else:
-                st.info("No orders in the selected date range.")
-
-
-            # --- Corrections: Return / Adjustment (no editing the original order) ---
-            st.markdown("---")
-            st.subheader("🛠️ Corrections (Return / Adjustment)")
-            st.caption(
-                "Instead of editing/deleting a recorded purchase, create a Return or an Adjustment to correct mistakes. "
-                "Returns reduce stock *and* undo unit-cost impact; Adjustments only change stock (no financial impact)."
-            )
-
-            if order_summary is not None and not order_summary.empty:
-                # Build labels for selection
-                _oids = [int(x) for x in order_summary["purchase_order_id"].tolist()]
-                _labels = []
-                for _, _r in order_summary.iterrows():
-                    _oid = int(_r["purchase_order_id"])
-                    _dt = _r.get("date", "")
-                    _sup = str(_r.get("supplier", "") or "")
-                    _on = str(_r.get("order_number", "") or _oid)
-                    _labels.append(f"{_dt} • {_sup} • #{_on} (ID {_oid})")
-
-                sel_pos = st.selectbox(
-                    "Select an order",
-                    options=list(range(len(_oids))),
-                    format_func=lambda i: _labels[i],
-                    index=0,
-                    key="po_correction_select",
-                )
-                sel_oid = int(_oids[int(sel_pos)])
-
-                # Header + items
-                _hdr = orders_df[orders_df["id_purchase_order"] == sel_oid].iloc[0] if (
-                    orders_df is not None and not orders_df.empty
-                    and "id_purchase_order" in orders_df.columns
-                    and (orders_df["id_purchase_order"] == sel_oid).any()
-                ) else None
-                _items_df = items_df[items_df["purchase_order_id"] == sel_oid].copy() if (
-                    items_df is not None and not items_df.empty and "purchase_order_id" in items_df.columns
-                ) else pd.DataFrame()
-
-                cur_type = str(_hdr.get("transaction_type", "") or "") if _hdr is not None else ""
-                cur_supplier = str(_hdr.get("supplier", "") or "") if _hdr is not None else ""
-                cur_order = str(_hdr.get("order_number", "") or "") if _hdr is not None else ""
-                try:
-                    cur_date = pd.to_datetime(_hdr.get("date", datetime.now().date()), errors="coerce").date() if _hdr is not None else datetime.now().date()
-                except Exception:
-                    cur_date = datetime.now().date()
-
-                if _hdr is not None:
-                    st.write(
-                        f"**Type:** {cur_type}  •  **Supplier:** {cur_supplier}  •  **Order #:** {cur_order if cur_order else sel_oid}"
-                    )
-                    st.write(f"**Date:** {cur_date}")
-                    if str(_hdr.get("notes", "") or "").strip():
-                        st.caption(str(_hdr.get("notes", "")))
-
-                # Map original quantities to help validate returns
-                original_qty = {}
-                if _items_df is not None and not _items_df.empty and "ingredient" in _items_df.columns and "quantity" in _items_df.columns:
-                    try:
-                        original_qty = (
-                            _items_df.groupby("ingredient")["quantity"].sum().astype(float).to_dict()
-                        )
-                    except Exception:
-                        original_qty = {}
-
-                if _items_df is not None and not _items_df.empty:
-                    show_cols = [c for c in ["ingredient", "quantity", "unit", "unit_price", "effective_unit_cost", "total_cost"] if c in _items_df.columns]
-                    st.dataframe(
-                        _items_df[show_cols].rename(
-                            columns={
-                                "ingredient": "Ingredient",
-                                "quantity": "Quantity",
-                                "unit": "Unit",
-                                "unit_price": "Unit Price",
-                                "effective_unit_cost": "Effective Unit Cost",
-                                "total_cost": "Line Total",
-                            }
-                        ),
-                        use_container_width=True,
-                        height=220,
-                    )
-                else:
-                    st.info("No items found for this order.")
-
-                a1, a2, a3, _ = st.columns([1, 1, 1, 5])
-                with a1:
-                    if st.button("↩️ Create Return", key=f"po_correction_return_btn_{sel_oid}"):
-                        st.session_state["po_correction_order_id"] = sel_oid
-                        st.session_state["po_correction_mode"] = "Return"
-                with a2:
-                    if st.button("⚙️ Create Adjustment", key=f"po_correction_adjust_btn_{sel_oid}"):
-                        st.session_state["po_correction_order_id"] = sel_oid
-                        st.session_state["po_correction_mode"] = "Adjustment"
-                with a3:
-                    if st.button("🧨 Void order", key=f"po_correction_void_btn_{sel_oid}"):
-                        st.session_state["po_correction_order_id"] = sel_oid
-                        st.session_state["po_correction_mode"] = "Void"
-
-                # --- Correction panel ---
-                if st.session_state.get("po_correction_order_id") == sel_oid and st.session_state.get("po_correction_mode") in {"Return", "Adjustment", "Void"}:
-                    mode = str(st.session_state.get("po_correction_mode"))
-                    st.markdown("---")
-                    st.subheader(f"🧾 {mode} for selected order")
-
-                    # Supplier: fixed to original when available
-                    if cur_supplier:
-                        supplier_for_correction = cur_supplier
-                        st.text_input("Supplier", value=cur_supplier, disabled=True, key=f"po_corr_supplier_view_{sel_oid}")
-                    else:
-                        sup_opts = suppliers_df["name"].dropna().astype(str).tolist() if (
-                            suppliers_df is not None and not suppliers_df.empty and "name" in suppliers_df.columns
-                        ) else []
-                        supplier_for_correction = st.selectbox(
-                            "Supplier*",
-                            ["Select Supplier"] + sup_opts,
-                            key=f"po_corr_supplier_pick_{sel_oid}",
-                        )
-
-                    default_prefix = {"Return": "RETURN", "Adjustment": "ADJ", "Void": "VOID"}.get(mode, "CORR")
-                    default_order_num = f"{default_prefix}-{cur_order if cur_order else sel_oid}"
-
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        corr_date = st.date_input(
-                            "Correction Date",
-                            value=datetime.now().date(),
-                            key=f"po_corr_date_{sel_oid}",
-                        )
-                    with c2:
-                        corr_order_number = st.text_input(
-                            "Reference #",
-                            value=default_order_num,
-                            key=f"po_corr_order_{sel_oid}",
-                        )
-
-                    default_note = f"{mode} created to correct order #{cur_order if cur_order else sel_oid} (ID {sel_oid})."
-                    corr_notes = st.text_area(
-                        "Notes",
-                        value=default_note,
-                        key=f"po_corr_notes_{sel_oid}",
-                    )
-
-                    # Items state
-                    corr_items_key = f"po_corr_items_state_{sel_oid}"
-                    if corr_items_key not in st.session_state:
-                        init = []
-                        if _items_df is not None and not _items_df.empty:
-                            for _, r in _items_df.iterrows():
-                                init.append(
-                                    {
-                                        "Ingredient": str(r.get("ingredient", "") or ""),
-                                        "Quantity": float(r.get("quantity", 0.0) or 0.0),
-                                        "Unit": str(r.get("unit", "") or ""),
-                                        "Unit Price": float(r.get("unit_price", r.get("effective_unit_cost", 0.0)) or 0.0),
-                                    }
-                                )
-                        if not init:
-                            init = [{"Ingredient": "", "Quantity": 0.0, "Unit": "", "Unit Price": 0.0}]
-                        st.session_state[corr_items_key] = init
-
-                    # Ingredient options: restrict to original items for Return/Void, full list for Adjustment
-                    if mode in {"Return", "Void"} and original_qty:
-                        ing_options = [""] + sorted([str(k) for k in original_qty.keys()])
-                    else:
-                        ing_options = [""] + (
-                            sorted(ingredients_df["name"].dropna().astype(str).tolist())
-                            if ingredients_df is not None and not ingredients_df.empty and "name" in ingredients_df.columns
-                            else []
-                        )
-
-                    # UI-only labels: show Manufacturer — Name when possible
-                    corr_ing_label_map = _ingredient_name_label_map(ingredients_df)
-
-                    lock_items = (mode == "Void")
-
-                    addc1, _ = st.columns([1, 6])
-                    with addc1:
-                        if st.button("➕ Add item", key=f"po_corr_add_item_{sel_oid}", disabled=lock_items):
-                            st.session_state[corr_items_key].append(
-                                {"Ingredient": "", "Quantity": 0.0, "Unit": "", "Unit Price": 0.0}
-                            )
-
-                    rows_to_remove = []
-                    for j, it in enumerate(list(st.session_state[corr_items_key])):
-                        r1, r2, r3, r4, r5 = st.columns([5, 2, 2, 2, 1])
-                        cur_ing = str(it.get("Ingredient", "") or "")
-                        with r1:
-                            ing_val = st.selectbox(
-                                "Ingredient",
-                                ing_options,
-                                index=(ing_options.index(cur_ing) if cur_ing in ing_options else 0),
-                                format_func=lambda x: corr_ing_label_map.get(str(x), str(x)) if str(x) else "",
-                                key=f"po_corr_ing_{sel_oid}_{j}",
-                                label_visibility="collapsed",
-                                disabled=lock_items,
-                            )
-                        with r2:
-                            qty_val = st.number_input(
-                                "Quantity",
-                                min_value=0.0,
-                                value=float(it.get("Quantity", 0.0) or 0.0),
-                                step=0.1,
-                                format="%.3f",
-                                key=f"po_corr_qty_{sel_oid}_{j}",
-                                label_visibility="collapsed",
-                                disabled=lock_items,
-                            )
-                        with r3:
-                            unit_val = st.text_input(
-                                "Unit",
-                                value=str(it.get("Unit", "") or ""),
-                                key=f"po_corr_unit_{sel_oid}_{j}",
-                                label_visibility="collapsed",
-                                disabled=lock_items,
-                            )
-                        with r4:
-                            # Adjustments: no financial impact by default
-                            disable_price = lock_items or (mode == "Adjustment")
-                            price_val = st.number_input(
-                                "Unit Price",
-                                min_value=0.0,
-                                value=float(it.get("Unit Price", 0.0) or 0.0),
-                                step=0.01,
-                                format="%.2f",
-                                key=f"po_corr_price_{sel_oid}_{j}",
-                                label_visibility="collapsed",
-                                disabled=disable_price,
-                            )
-                        with r5:
-                            if st.button("🗑️", key=f"po_corr_rm_{sel_oid}_{j}", disabled=lock_items):
-                                rows_to_remove.append(j)
-
-                        st.session_state[corr_items_key][j] = {
-                            "Ingredient": str(ing_val),
-                            "Quantity": float(qty_val),
-                            "Unit": str(unit_val),
-                            "Unit Price": float(price_val),
-                        }
-
-                    for idx in sorted(rows_to_remove, reverse=True):
-                        try:
-                            st.session_state[corr_items_key].pop(idx)
-                        except Exception:
-                            pass
-
-                    # Validation + preview
-                    items = pd.DataFrame(
-                        st.session_state[corr_items_key],
-                        columns=["Ingredient", "Quantity", "Unit", "Unit Price"],
-                    ).fillna({"Ingredient": "", "Quantity": 0.0, "Unit Price": 0.0})
-                    items = items[(items["Ingredient"].astype(str).str.len() > 0) & (items["Quantity"] > 0)]
-
-                    warnings = []
-                    if mode in {"Return", "Void"} and original_qty:
-                        for _, r in items.iterrows():
-                            ing = str(r["Ingredient"])
-                            qty = float(r["Quantity"])
-                            max_qty = float(original_qty.get(ing, 0.0) or 0.0)
-                            if qty > max_qty + 1e-9:
-                                warnings.append(f"Return qty for '{ing}' ({qty:,.3f}) is greater than original ({max_qty:,.3f}).")
-
-                    if warnings:
-                        st.warning("\n".join(warnings))
-
-                    preview_rows = []
-                    for _, r in items.iterrows():
-                        ing = str(r["Ingredient"])
-                        qty = float(r["Quantity"])
-                        unit = str(r.get("Unit", "") or "")
-                        unit_price = float(r.get("Unit Price", 0.0) or 0.0)
-
-                        # Costs: Return/Void are negative (refund). Adjustment has zero financial impact.
-                        if mode in {"Return", "Void"}:
-                            line_total = -1.0 * qty * unit_price
-                        else:
-                            line_total = 0.0
-
-                        preview_rows.append(
-                            {
-                                "Ingredient": ing,
-                                "Quantity": qty,
-                                "Unit": unit,
-                                "Unit Price": unit_price,
-                                "Freight / Unit": 0.0,
-                                "Effective Unit Cost": unit_price,
-                                "Line Total": float(line_total),
-                            }
-                        )
-
-                    if preview_rows:
-                        st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, height=220)
-                    else:
-                        st.info("Add at least one valid item to preview.")
-
-                    s1, s2, _ = st.columns([1, 1, 6])
-                    with s1:
-                        if st.button("💾 Save correction", type="primary", key=f"po_corr_save_{sel_oid}"):
-                            if (not supplier_for_correction) or (supplier_for_correction == "Select Supplier"):
-                                st.error("Please select a supplier.")
-                            elif not preview_rows:
-                                st.error("Please add at least one valid item.")
-                            else:
-                                try:
-                                    tx_type = "Return" if mode in {"Return", "Void"} else "Adjustment"
-                                    save_purchase_order_fast(
-                                        transaction_type=tx_type,
-                                        supplier=str(supplier_for_correction),
-                                        order_number=str(corr_order_number),
-                                        po_date=corr_date,
-                                        freight_total=0.0,
-                                        notes=str(corr_notes),
-                                        recorded_by="User",
-                                        preview_rows=preview_rows,
-                                    )
-
-                                    # Returns should also undo unit-cost impact
-                                    if tx_type == "Return":
-                                        try:
-                                            eng = get_engine()
-                                            with eng.begin() as conn:
-                                                _recalc_unit_cost_for_ingredients(conn, [r["Ingredient"] for r in preview_rows])
-                                        except Exception:
-                                            pass
-
-                                    # Clear state
-                                    st.session_state.pop(corr_items_key, None)
-                                    st.session_state.pop("po_correction_order_id", None)
-                                    st.session_state.pop("po_correction_mode", None)
-                                    data = get_all_data()
-                                    st.success("✅ Correction saved!")
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"Erro ao salvar: {e}")
-                    with s2:
-                        if st.button("✖ Cancel", key=f"po_corr_cancel_{sel_oid}"):
-                            st.session_state.pop(corr_items_key, None)
-                            st.session_state.pop("po_correction_order_id", None)
-                            st.session_state.pop("po_correction_mode", None)
-
-            # Expanders with items
-            st.markdown("---")
-            st.subheader("📦 Order Details")
-            for _, o in order_summary.head(25).iterrows():
-                oid = o["purchase_order_id"]
-                title = f"{o.get('Date', o.get('date'))} • {o.get('supplier', '')} • #{o.get('order_number', oid)}"
-                with st.expander(title, expanded=False):
-                    sub = filtered[filtered["purchase_order_id"] == oid].copy()
-                    sub["date"] = pd.to_datetime(sub["date"], errors="coerce").dt.date
-                    show_cols = [
-                        "ingredient",
-                        "quantity",
-                        "unit",
-                        "unit_price",
-                        "freight_per_unit",
-                        "effective_unit_cost",
-                        "total_cost",
-                    ]
-                    sub2 = sub[show_cols].copy()
-                    st.dataframe(
-                        sub2.rename(
-                            columns={
-                                "ingredient": "Ingredient",
-                                "quantity": "Quantity",
-                                "unit": "Unit",
-                                "unit_price": "Unit Price",
-                                "freight_per_unit": "Freight/Unit",
-                                "effective_unit_cost": "Effective Unit Cost",
-                                "total_cost": "Line Total",
-                            }
-                        ),
-                        use_container_width=True,
-                        height=240,
-                    )
-
-            # Export line level
-            st.markdown("---")
-            csv = filtered.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Export filtered line items (CSV)",
-                data=csv,
-                file_name="purchase_order_items.csv",
-                mime="text/csv",
-                key="export_po_items_csv",
-            )
-
-        elif not legacy_purchases_df.empty:
-            st.info("Showing legacy purchase history (single-item purchases).")
-            st.dataframe(legacy_purchases_df, use_container_width=True, height=450)
-        else:
-            st.info("No purchase history available yet. Record your first purchase in the 'New Purchase' tab.")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    with tab_suppliers:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("🏭 Suppliers")
-        st.caption("Manage suppliers here. Ingredients are linked to a supplier, and Purchases can only include items from the selected supplier.")
-
-        suppliers_df = data.get("suppliers", pd.DataFrame()).copy()
-
-        # Normalize id column (SQLite/Postgres)
-        sup_id_col = None
-        for cand in ["id_supplier", "id"]:
-            if cand in suppliers_df.columns:
-                sup_id_col = cand
-                break
-
-        # --- List ---
-        if suppliers_df.empty:
-            st.info("No suppliers yet. Add your first supplier below.")
-        else:
-            col_l1, col_l2 = st.columns([2, 1])
-            with col_l1:
-                q = st.text_input("Search suppliers", key="sup_search", placeholder="Type a name, contact, email...")
-            with col_l2:
-                status_filter = st.selectbox(
-                    "Status",
-                    ["All"] + sorted(suppliers_df.get("status", pd.Series(dtype=str)).dropna().astype(str).unique().tolist()),
-                    key="sup_status_filter",
-                )
-
-            view_df = suppliers_df.copy()
-            if q:
-                ql = q.lower()
-                hay = (
-                    view_df.get("name", "").astype(str)
-                    + " " + view_df.get("contact_person", "").astype(str)
-                    + " " + view_df.get("email", "").astype(str)
-                    + " " + view_df.get("phone", "").astype(str)
-                ).str.lower()
-                view_df = view_df[hay.str.contains(ql, na=False)]
-            if status_filter != "All" and "status" in view_df.columns:
-                view_df = view_df[view_df["status"].astype(str) == status_filter]
-
-            show_cols = [c for c in [sup_id_col, "name", "contact_person", "email", "phone", "status", "notes"] if c and c in view_df.columns]
-            st.dataframe(
-                view_df[show_cols].rename(
-                    columns={
-                        sup_id_col: "ID" if sup_id_col else "ID",
-                        "name": "Supplier",
-                        "contact_person": "Contact Person",
-                        "email": "Email",
-                        "phone": "Phone",
-                        "status": "Status",
-                        "notes": "Notes",
-                    }
-                ),
-                use_container_width=True,
-                height=280,
-            )
-
-        st.markdown("---")
-        st.subheader("➕ Add supplier")
-        with st.form("sup_add_form", clear_on_submit=True):
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                sup_name = st.text_input("Supplier Name*", key="sup_add_name")
-                contact_person = st.text_input("Contact Person", key="sup_add_contact")
-            with c2:
-                email = st.text_input("Email", key="sup_add_email")
-                phone = st.text_input("Phone", key="sup_add_phone")
-            with c3:
-                status = st.selectbox("Status", ["Active", "Inactive"], key="sup_add_status")
-                website = st.text_input("Website", key="sup_add_website")
-
-            address = st.text_input("Address", key="sup_add_address")
-            col_city, col_country = st.columns(2)
-            with col_city:
-                city = st.text_input("City", key="sup_add_city")
-            with col_country:
-                country = st.text_input("Country", key="sup_add_country")
-            notes = st.text_area("Notes", key="sup_add_notes")
-            add_ok = st.form_submit_button("Save supplier", type="primary", use_container_width=True)
-
-        if add_ok:
-            if not sup_name:
-                st.error("Supplier name is required!")
-            else:
-                # Basic uniqueness by case-insensitive name
-                existing = (
-                    suppliers_df.get("name", pd.Series(dtype=str)).dropna().astype(str).str.lower().tolist()
-                    if not suppliers_df.empty else []
-                )
-                if str(sup_name).lower() in existing:
-                    st.warning("Supplier already exists. Use the edit section below to update it.")
-                else:
-                    insert_data(
-                        "suppliers",
-                        {
-                            "name": sup_name,
-                            "contact_person": contact_person,
-                            "email": email,
-                            "phone": phone,
-                            "status": status,
-                            "website": website,
-                            "address": address,
-                            "city": city,
-                            "country": country,
-                            "notes": notes,
-                        },
-                    )
-                    st.success(f"✅ Supplier '{sup_name}' added!")
-                    data = get_all_data()
-                    st.rerun()
-
-        st.markdown("---")
-        st.subheader("✏️ Edit supplier")
-
-        suppliers_df = data.get("suppliers", pd.DataFrame()).copy()
-        if suppliers_df.empty:
-            st.info("Add a supplier first to edit it.")
-        else:
-            sup_names = suppliers_df["name"].dropna().astype(str).sort_values().tolist() if "name" in suppliers_df.columns else []
-            selected = st.selectbox("Select supplier", ["Select..."] + sup_names, key="sup_edit_select")
-
-            if selected and selected != "Select...":
-                row = suppliers_df.loc[suppliers_df["name"].astype(str) == str(selected)].iloc[0]
-                supplier_pk = None
-                if "id_supplier" in suppliers_df.columns:
-                    supplier_pk = row.get("id_supplier")
-                elif "id" in suppliers_df.columns:
-                    supplier_pk = row.get("id")
-
-                with st.form("sup_edit_form", clear_on_submit=False):
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        e_name = st.text_input("Supplier Name*", value=str(row.get("name", "")), key="sup_edit_name")
-                        e_contact = st.text_input("Contact Person", value=str(row.get("contact_person", "") or ""), key="sup_edit_contact")
-                    with c2:
-                        e_email = st.text_input("Email", value=str(row.get("email", "") or ""), key="sup_edit_email")
-                        e_phone = st.text_input("Phone", value=str(row.get("phone", "") or ""), key="sup_edit_phone")
-                    with c3:
-                        e_status = st.selectbox(
-                            "Status",
-                            ["Active", "Inactive"],
-                            index=0 if str(row.get("status", "Active")) == "Active" else 1,
-                            key="sup_edit_status",
-                        )
-                        e_website = st.text_input("Website", value=str(row.get("website", "") or ""), key="sup_edit_website")
-
-                    e_address = st.text_input("Address", value=str(row.get("address", "") or ""), key="sup_edit_address")
-                    col_city2, col_country2 = st.columns(2)
-                    with col_city2:
-                        e_city = st.text_input("City", value=str(row.get("city", "") or ""), key="sup_edit_city")
-                    with col_country2:
-                        e_country = st.text_input("Country", value=str(row.get("country", "") or ""), key="sup_edit_country")
-                    e_notes = st.text_area("Notes", value=str(row.get("notes", "") or ""), key="sup_edit_notes")
-
-                    edit_ok = st.form_submit_button("Update supplier", type="primary", use_container_width=True)
-
-                if edit_ok:
-                    if not e_name:
-                        st.error("Supplier name is required!")
-                    else:
-                        where_clause = "id_supplier = :id" if "id_supplier" in suppliers_df.columns else "id = :id"
-                        update_data(
-                            "suppliers",
-                            {
-                                "name": e_name,
-                                "contact_person": e_contact,
-                                "email": e_email,
-                                "phone": e_phone,
-                                "status": e_status,
-                                "website": e_website,
-                                "address": e_address,
-                                "city": e_city,
-                                "country": e_country,
-                                "notes": e_notes,
-                            },
-                            where_clause,
-                            {"id": supplier_pk},
-                        )
-                        st.success("✅ Supplier updated!")
-                        data = get_all_data()
-                        st.rerun()
-
-                # Delete (outside any form)
-                st.markdown("##### 🗑️ Delete")
-                st.warning("Deleting a supplier does not automatically update linked ingredients. Consider setting it to Inactive instead.")
-                confirm_del = st.checkbox("I understand the consequences", key="sup_delete_confirm")
-                if st.button("Delete supplier", key="sup_delete_btn", use_container_width=True, disabled=not confirm_del):
-                    where_clause = "id_supplier = :id" if "id_supplier" in suppliers_df.columns else "id = :id"
-                    delete_data("suppliers", where_clause, {"id": supplier_pk})
-                    st.success("✅ Supplier deleted!")
-                    data = get_all_data()
-                    st.rerun()
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    with tab_reports:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📊 Purchase Reports & Analytics")
-
-        # Normalize purchases for analytics:
-        # Prefer the purchase-by-order model (effective_unit_cost already includes freight/unit).
-        orders_df = data.get("purchase_orders", pd.DataFrame())
-        items_df = data.get("purchase_order_items", pd.DataFrame())
-        if not orders_df.empty and not items_df.empty:
-            merged = items_df.merge(
-                orders_df,
-                left_on="purchase_order_id",
-                right_on="id_purchase_order",
-                how="left",
-                suffixes=("_item", ""),
-            )
-            purchases_df = pd.DataFrame(
-                {
-                    "transaction_type": merged.get("transaction_type"),
-                    "ingredient": merged.get("ingredient"),
-                    "supplier": merged.get("supplier"),
-                    "quantity": merged.get("quantity"),
-                    "unit": merged.get("unit"),
-                    "unit_cost": merged.get("effective_unit_cost"),
-                    "total_cost": merged.get("total_cost"),
-                    "order_number": merged.get("order_number"),
-                    "date": merged.get("date"),
-                    "notes": merged.get("notes"),
-                }
-            )
-        else:
-            purchases_df = data.get("purchases", pd.DataFrame())
-        if not purchases_df.empty:
-            # Reports disponíveis
-            report_type = st.selectbox(
-                "Select Report",
-                ["Monthly Spending", "Supplier Performance", "Ingredient Cost Trends", "Low Stock Alerts", "Purchase Forecast"],
-                key="report_type"
-            )
-            
-            if report_type == "Monthly Spending":
-                st.markdown("### 📈 Monthly Spending Report")
-                
-                # Agrupar por mês
-                purchases_copy = purchases_df.copy()
-                purchases_copy["date"] = pd.to_datetime(purchases_copy["date"])
-                purchases_copy["month"] = purchases_copy["date"].dt.to_period("M").astype(str)
-                
-                monthly_spending = purchases_copy.groupby("month").agg({
-                    "total_cost": "sum"
-                }).reset_index()
-                monthly_spending.columns = ["Month", "Total Spending"]
-                
-                # Add contagem de compras separadamente
-                purchase_counts = purchases_copy.groupby("month").size().reset_index()
-                purchase_counts.columns = ["Month", "Number of Purchases"]
-                
-                # Combinar
-                monthly_spending = pd.merge(monthly_spending, purchase_counts, on="Month")
-                
-                # Gráfico
-                fig_report = go.Figure()
-                fig_report.add_trace(go.Bar(
-                    x=monthly_spending["Month"],
-                    y=monthly_spending["Total Spending"],
-                    name="Spending",
-                    marker_color="#4caf50"
-                ))
-                
-                fig_report.add_trace(go.Scatter(
-                    x=monthly_spending["Month"],
-                    y=monthly_spending["Number of Purchases"],
-                    name="Purchase Count",
-                    yaxis="y2",
-                    line=dict(color="#ff6b6b", width=3)
-                ))
-                
-                fig_report.update_layout(
-                    title="Monthly Spending & Purchase Count",
-                    xaxis_title="Month",
-                    yaxis_title="Spending ($)",
-                    yaxis2=dict(
-                        title="Purchase Count",
-                        overlaying="y",
-                        side="right"
-                    ),
-                    height=500
-                )
-                
-                st.plotly_chart(fig_report, use_container_width=True)
-                
-                # Tabela de dados
-                st.dataframe(
-                    monthly_spending.sort_values("Total Spending", ascending=False),
-                    use_container_width=True
-                )
-            
-            elif report_type == "Supplier Performance":
-                st.markdown("### 🏭 Supplier Performance Report")
-                
-                # Calcular gastos por fornecedor
-                supplier_spending = purchases_df.groupby("supplier").agg({
-                    "total_cost": "sum",
-                    "quantity": "sum"
-                }).reset_index()
-                supplier_spending.columns = ["Supplier", "Total Spent", "Total Quantity"]
-                
-                # Contar transações por fornecedor separadamente
-                supplier_counts = purchases_df.groupby("supplier").size().reset_index()
-                supplier_counts.columns = ["Supplier", "Purchase Count"]
-                
-                # Combinar
-                supplier_performance = pd.merge(supplier_spending, supplier_counts, on="Supplier")
-                supplier_performance = supplier_performance.sort_values("Total Spent", ascending=False)
-                
-                # Gráfico
-                fig_supplier = go.Figure(data=[
-                    go.Bar(
-                        x=supplier_performance["Supplier"],
-                        y=supplier_performance["Total Spent"],
-                        text=supplier_performance["Total Spent"].round(2),
-                        textposition='auto',
-                        marker_color="#2196f3"
-                    )
-                ])
-                
-                fig_supplier.update_layout(
-                    title="Top Suppliers by Total Spending",
-                    xaxis_title="Supplier",
-                    yaxis_title="Total Spent ($)",
-                    height=500
-                )
-                
-                st.plotly_chart(fig_supplier, use_container_width=True)
-                
-                # Tabela detalhada
-                st.dataframe(
-                    supplier_performance,
-                    use_container_width=True
-                )
-            
-            elif report_type == "Ingredient Cost Trends":
-                st.markdown("### 🌾 Ingredient Cost Trends")
-                
-                # Top 10 ingredientes por gasto
-                ingredient_spending = purchases_df.groupby("ingredient").agg({
-                    "total_cost": "sum",
-                    "effective_unit_cost": "mean",
-                    "quantity": "sum"
-                }).reset_index()
-                
-                ingredient_spending.columns = ["Ingredient", "Total Spent", "Avg Unit Cost", "Total Quantity"]
-                ingredient_spending = ingredient_spending.sort_values("Total Spent", ascending=False).head(10)
-                
-                fig_ing = make_subplots(
-                    rows=2, cols=1,
-                    subplot_titles=("Top 10 Ingredients by Total Spending", "Average Unit Cost")
-                )
-                
-                fig_ing.add_trace(
-                    go.Bar(
-                        x=ingredient_spending["Ingredient"],
-                        y=ingredient_spending["Total Spent"],
-                        name="Total Spent",
-                        marker_color="#ff9800"
-                    ),
-                    row=1, col=1
-                )
-                
-                fig_ing.add_trace(
-                    go.Bar(
-                        x=ingredient_spending["Ingredient"],
-                        y=ingredient_spending["Avg Unit Cost"],
-                        name="Avg Unit Cost",
-                        marker_color="#9c27b0"
-                    ),
-                    row=2, col=1
-                )
-                
-                fig_ing.update_layout(height=600, showlegend=False)
-                st.plotly_chart(fig_ing, use_container_width=True)
-            
-            elif report_type == "Low Stock Alerts":
-                st.markdown("### ⚠️ Low Stock Alert Report")
-                
-                # Combinar dados de ingredientes e compras
-                ingredients_df = data.get("ingredients", pd.DataFrame())
-                if not ingredients_df.empty:
-                    low_stock_items = []
-                    
-                    for _, ing in ingredients_df.iterrows():
-                        if ing["stock"] < ing.get("low_stock_threshold", 10):
-                            # Calcular dias desde a última compra
-                            last_purchase = None
-                            if not purchases_df.empty:
-                                ing_purchases = purchases_df[purchases_df["ingredient"] == ing["name"]]
-                                if len(ing_purchases) > 0:
-                                    last_purchase = ing_purchases["date"].max()
-                            
-                            low_stock_items.append({
-                                "Ingredient": ing["name"],
-                                "Current Stock": ing["stock"],
-                                "Unit": ing["unit"],
-                                "Low Threshold": ing.get("low_stock_threshold", 10),
-                                "Status": "Critical" if ing["stock"] == 0 else "Low",
-                                "Last Purchase": last_purchase.date() if last_purchase else "Never",
-                                "Suggested Order": max(ing.get("low_stock_threshold", 10) * 2 - ing["stock"], 0)
-                            })
-                    
-                    if len(low_stock_items) > 0:
-                        low_stock_df = pd.DataFrame(low_stock_items)
-                        
-                        # Colorir por status
-                        def color_status(val):
-                            if val == "Critical":
-                                return 'background-color: #ffcccc'
-                            elif val == "Low":
-                                return 'background-color: #fff3cd'
-                            return ''
-                        
-                        styled_df = low_stock_df.style.applymap(color_status, subset=['Status'])
-                        
-                        st.dataframe(
-                            styled_df,
-                            use_container_width=True
-                        )
-                        
-                        # Botão para criar pedido de compra
-                        if st.button("🛒 Create Purchase Orders for All", use_container_width=True, key="create_all_po"):
-                            st.info("This would create purchase orders for all low stock items in a real system.")
-                    else:
-                        st.success("✅ No low stock items! All ingredients are above their thresholds.")
-                else:
-                    st.info("No ingredient data available.")
-            
-            elif report_type == "Purchase Forecast":
-                st.markdown("### 🔮 Purchase Forecast")
-                
-                # Previsão simples baseada em histórico
-                st.info("""
-                **Purchase Forecast Analysis**  
-                Based on your purchase history and current stock levels,  
-                this report helps predict when you'll need to reorder ingredients.
-                """)
-                
-                # Análise simples
-                ingredients_df = data.get("ingredients", pd.DataFrame())
-                if not ingredients_df.empty and not purchases_df.empty:
-                    forecast_data = []
-                    
-                    for _, ing in ingredients_df.iterrows():
-                        # Calcular taxa de uso média
-                        ing_purchases = purchases_df[purchases_df["ingredient"] == ing["name"]]
-                        
-                        if len(ing_purchases) > 1:
-                            # Calcular taxa de uso (compras por mês)
-                            ing_purchases["date"] = pd.to_datetime(ing_purchases["date"])
-                            monthly_purchases = ing_purchases.groupby(
-                                ing_purchases["date"].dt.to_period("M")
-                            )["quantity"].sum().mean()
-                            
-                            # Dias até esgotar
-                            if monthly_purchases > 0:
-                                daily_usage = monthly_purchases / 30
-                                days_remaining = ing["stock"] / daily_usage if daily_usage > 0 else 999
-                                
-                                forecast_data.append({
-                                    "Ingredient": ing["name"],
-                                    "Current Stock": ing["stock"],
-                                    "Unit": ing["unit"],
-                                    "Avg Monthly Usage": round(monthly_purchases, 2),
-                                    "Days Until Empty": round(days_remaining, 1),
-                                    "Status": "Critical" if days_remaining < 7 else 
-                                            "Warning" if days_remaining < 14 else 
-                                            "Good" if days_remaining < 30 else "Excellent"
-                                })
-                    
-                    if len(forecast_data) > 0:
-                        forecast_df = pd.DataFrame(forecast_data)
-                        st.dataframe(
-                            forecast_df.sort_values("Days Until Empty"),
-                            use_container_width=True
-                        )
-                    else:
-                        st.info("Insufficient purchase history for forecasting.")
-                else:
-                    st.info("Need more purchase history to generate forecasts.")
-        
-        else:
-            st.info("""
-            ## 📊 Reports & Analytics
-            
-            Once you start recording purchases, you'll be able to generate various reports:
-            
-            - **Monthly Spending**: Track your spending over time
-            - **Supplier Performance**: Compare suppliers by cost and reliability  
-            - **Ingredient Cost Trends**: Monitor price changes for key ingredients
-            - **Low Stock Alerts**: Automatic alerts for items needing reorder
-            - **Purchase Forecast**: Predict when you'll need to reorder
-            
-            Start by recording purchases in the 'New Purchase' tab!
-            """)
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-
-# -----------------------------
-# Recipes Page
-# -----------------------------
-elif page == "Recipes":
-    st.title("📋 Recipe Management")
-    
-    st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-    st.subheader("🍺 Recipe Datebase")
-    
-    # Verificar se temos dados de receitas
-    recipes_df = data.get("recipes", pd.DataFrame())
-    if recipes_df.empty:
-        st.info("""
-        ## 📋 No Recipes Found
-        
-        To get started with Recipe Management:
-        
-        1. **Add recipes manually** using the form below
-        2. **Import from Excel** if you have existing recipes
-        3. **Clone existing recipes** to create variations
-        
-        Start by creating your first recipe!
-        """)
-    
-    # Tabs para gerenciamento de receitas
-    tab_view, tab_create, tab_import, tab_analyze = st.tabs([
-        "📖 View Recipes",
-        "➕ Create Recipe",
-        "📤 Import Recipes",
-        "📊 Analyze Recipes"
-    ])
-    
-    with tab_view:
-        st.subheader("📖 Recipe Library")
-
-        # Edit panel (shows when a recipe has been selected)
-        if st.session_state.get('edit_recipe') is not None:
-            edit_id = st.session_state.get('edit_recipe')
-
-            # Locate the recipe row
-            rid_col = _col(recipes_df, 'id_recipe', 'id_receipt', 'id')
-            recipe_row = None
-            if rid_col and not recipes_df.empty:
-                match = recipes_df[recipes_df[rid_col].astype(str) == str(edit_id)]
-                if not match.empty:
-                    recipe_row = match.iloc[0]
-            if recipe_row is None and not recipes_df.empty:
-                # fallback: try index
-                try:
-                    recipe_row = recipes_df.loc[edit_id]
-                except Exception:
-                    recipe_row = None
-
-            if recipe_row is None:
-                st.warning('Selected recipe not found (it may have been deleted).')
-                st.session_state.edit_recipe = None
-            else:
-                with st.expander('📝 Edit Recipe', expanded=True):
-                    # Current values (with schema fallbacks)
-                    name_col = _col(recipes_df, 'name', 'recipe_name', 'title')
-                    style_col = _col(recipes_df, 'style', 'beer_style', 'type_style')
-                    desc_col = _col(recipes_df, 'description', 'notes', 'desc')
-                    batch_col = _col(recipes_df, 'batch_volume', 'batch_size', 'batch_l', 'volume_l', 'volume')
-                    eff_col = _col(recipes_df, 'efficiency', 'brewhouse_efficiency', 'brew_efficiency', 'bh_efficiency', 'efficiency_pct', 'efficiency_percent')
-                    og_col = _col(recipes_df, 'og', 'original_gravity', 'target_original_gravity', 'target_og', 'og_target', 'og_planned', 'og_plato', 'original_gravity_plato', 'target_og_plato', 'target_original_gravity_plato', 'original_gravity_p', 'og_p')
-                    fg_col = _col(recipes_df, 'fg', 'final_gravity', 'target_final_gravity', 'target_fg', 'fg_target', 'fg_planned', 'fg_plato', 'final_gravity_plato', 'target_fg_plato', 'target_final_gravity_plato', 'final_gravity_p', 'fg_p')
-                    ibu_col = _col(recipes_df, 'ibus', 'ibu', 'target_ibu', 'ibu_target')
-                    ebc_col = _col(recipes_df, 'ebc', 'color_ebc', 'srm', 'target_ebc', 'ebc_target', 'color')
-
-                    cur_name = recipe_row.get(name_col) if name_col else recipe_row.get('name', recipe_row.get('recipe_name', ''))
-                    cur_style = recipe_row.get(style_col) if style_col else recipe_row.get('style', recipe_row.get('beer_style', ''))
-                    cur_desc = recipe_row.get(desc_col) if desc_col else recipe_row.get('description', recipe_row.get('notes', ''))
-                    cur_batch = recipe_row.get(batch_col) if batch_col else recipe_row.get('batch_volume', recipe_row.get('batch_size', None))
-                    cur_eff = recipe_row.get(eff_col) if eff_col else recipe_row.get('efficiency', None)
-                    cur_og = recipe_row.get(og_col) if og_col else recipe_row.get('og', recipe_row.get('original_gravity', recipe_row.get('og_plato', None)))
-                    cur_fg = recipe_row.get(fg_col) if fg_col else recipe_row.get('fg', recipe_row.get('final_gravity', recipe_row.get('fg_plato', None)))
-                    cur_ibu = recipe_row.get(ibu_col) if ibu_col else recipe_row.get('ibus', recipe_row.get('ibu', None))
-                    cur_ebc = recipe_row.get(ebc_col) if ebc_col else recipe_row.get('ebc', recipe_row.get('color_ebc', recipe_row.get('srm', None)))
-                    # Brewery selection
-                    breweries_df = data.get('breweries', pd.DataFrame())
-                    brewery_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-                    brewery_name_col = _col(breweries_df, 'name', 'brewery_name')
-
-                    # attempt to find current brewery id
-                    cur_brewery_id = recipe_row.get('brewery_id', recipe_row.get('id_brewery', recipe_row.get('target_brewery_id', recipe_row.get('id_target_brewery', recipe_row.get('brewery_target_id', recipe_row.get('id_brewery_target', None))))))
-
-                    # Sometimes legacy schemas store the brewery as a *name* instead of an id
-                    cur_brewery_name = recipe_row.get('brewery_name', recipe_row.get('target_brewery_name', recipe_row.get('brewery_target_name', recipe_row.get('target_brewery', recipe_row.get('brewery_target', recipe_row.get('brewery', None))))))
-
-                    with st.form(key=f'edit_recipe_form_{str(edit_id)}'):
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            new_name = st.text_input('Recipe Name*', value=str(cur_name) if cur_name is not None else '')
-                            new_style = st.text_input('Beer Style', value=str(cur_style) if cur_style is not None else '')
-
-                            if not breweries_df.empty and brewery_id_col and brewery_name_col:
-                                brewery_options = {row[brewery_id_col]: row[brewery_name_col] for _, row in breweries_df.iterrows()}
-                                ids = list(brewery_options.keys())
-                                # Determine index (supports id stored as int/uuid/str OR stored as name)
-                                idx = 0
-                                try:
-                                    ids_str = [str(x) for x in ids]
-                                    if cur_brewery_id is not None and str(cur_brewery_id) in ids_str:
-                                        idx = ids_str.index(str(cur_brewery_id))
-                                    elif cur_brewery_name is not None:
-                                        names = [str(brewery_options.get(_id, '')).strip() for _id in ids]
-                                        name_map = {nm.lower(): i for i, nm in enumerate(names) if nm}
-                                        idx = name_map.get(str(cur_brewery_name).strip().lower(), 0)
-                                except Exception:
-                                    idx = 0
-                                new_brewery = st.selectbox('Target Brewery', options=ids, index=idx,
-                                                          format_func=lambda x: brewery_options.get(x, str(x)))
-                                new_brewery_name = brewery_options.get(new_brewery)
-                            else:
-                                new_brewery = cur_brewery_id
-                                new_brewery_name = recipe_row.get('brewery_name', None)
-                                st.info('Brewery list not available; keeping current brewery.')
-
-                            new_batch = st.number_input('Batch Volume (L)', min_value=0.0, value=float(cur_batch) if cur_batch not in [None, '', 'N/A'] and str(cur_batch) != 'nan' else 0.0, step=0.5)
-                            new_eff = st.number_input('Efficiency (%)', min_value=0.0, max_value=100.0, value=float(cur_eff) if cur_eff not in [None, '', 'N/A'] and str(cur_eff) != 'nan' else 0.0, step=1.0)
-
-                        with c2:
-                            new_og = st.number_input('OG (°P)', min_value=0.0, value=float(cur_og) if cur_og not in [None, '', 'N/A'] and str(cur_og) != 'nan' else 0.0, step=0.1)
-                            new_fg = st.number_input('FG (°P)', min_value=0.0, value=float(cur_fg) if cur_fg not in [None, '', 'N/A'] and str(cur_fg) != 'nan' else 0.0, step=0.1)
-                            new_ibu = st.number_input('IBU', min_value=0.0, value=float(cur_ibu) if cur_ibu not in [None, '', 'N/A'] and str(cur_ibu) != 'nan' else 0.0, step=1.0)
-                            new_ebc = st.number_input('Color (EBC)', min_value=0.0, value=float(cur_ebc) if cur_ebc not in [None, '', 'N/A'] and str(cur_ebc) != 'nan' else 0.0, step=1.0)
-
-                        new_desc = st.text_area('Description / Notes', value=str(cur_desc) if cur_desc is not None else '', height=120)
-
-                        colb1, colb2, colb3 = st.columns([1,1,3])
-                        with colb1:
-                            save = st.form_submit_button('💾 Save', type='primary', use_container_width=True)
-                        with colb2:
-                            cancel = st.form_submit_button('✖ Cancel', use_container_width=True)
-
-
-
-                    # -----------------------------
-                    # Ingredients editor
-                    # -----------------------------
-                    st.markdown("### 🧪 Recipe Ingredients")
-
-                    ingredients_df = data.get("ingredients", pd.DataFrame())
-                    ing_id_col = _col(ingredients_df, 'id_ingredient', 'ingredient_id', 'id')
-                    ing_name_col = _col(ingredients_df, 'name', 'ingredient_name', 'ingredient')
-                    ing_unit_col = _col(ingredients_df, 'unit')
-
-                    recipe_items_df = data.get("recipe_items", pd.DataFrame())
-                    ri_recipe_col = _col(recipe_items_df, 'recipe_id', 'id_recipe', 'id_receipt')
-                    ri_ing_id_col = _col(recipe_items_df, 'id_ingredient', 'ingredient_id')
-                    ri_ing_name_col = _col(recipe_items_df, 'ingredient_name', 'ingredient')
-                    ri_qty_col = _col(recipe_items_df, 'quantity')
-                    ri_unit_col = _col(recipe_items_df, 'unit')
-
-                    edit_items_key = f"edit_recipe_items_{str(edit_id)}"
-                    edit_count_key = f"edit_recipe_ing_count_{str(edit_id)}"
-
-                    # Load items once per edit session
-                    if edit_items_key not in st.session_state:
-                        items = []
-                        if recipe_items_df is not None and not recipe_items_df.empty and ri_recipe_col:
-                            try:
-                                _f = recipe_items_df[recipe_items_df[ri_recipe_col].astype(str) == str(edit_id)].copy()
-                            except Exception:
-                                _f = pd.DataFrame()
-                            if not _f.empty:
-                                for _, r in _f.iterrows():
-                                    nm = r.get(ri_ing_name_col) if ri_ing_name_col else None
-                                    iid = r.get(ri_ing_id_col) if ri_ing_id_col else None
-                                    qty = r.get(ri_qty_col) if ri_qty_col else 0.0
-                                    unit = r.get(ri_unit_col) if ri_unit_col else None
-                                    items.append({
-                                        'id_ingredient': iid,
-                                        'ingredient_name': nm,
-                                        'quantity': float(qty) if qty not in [None, '', 'N/A'] and str(qty) != 'nan' else 0.0,
-                                        'unit': unit,
-                                    })
-                        st.session_state[edit_items_key] = items
-                        st.session_state[edit_count_key] = max(1, len(items) if items else 1)
-
-                    # Ensure count exists
-                    if edit_count_key not in st.session_state:
-                        st.session_state[edit_count_key] = max(1, len(st.session_state.get(edit_items_key, [])) or 1)
-
-                    # Ingredient options
-                    ingredient_options = []
-                    ing_lookup = {}
-                    if ingredients_df is not None and not ingredients_df.empty and ing_id_col and ing_name_col:
-                        ing_mfg_col = _col(ingredients_df, 'manufacturer', 'brand', 'producer', 'maltster', 'maker')
-                        for _, r in ingredients_df.iterrows():
-                            _iid = r.get(ing_id_col)
-                            _nm = r.get(ing_name_col)
-                            if _iid is None or _nm is None:
-                                continue
-                            ingredient_options.append(_iid)
-                            _nm_s = str(_nm)
-                            _mfg = str(r.get(ing_mfg_col) or '').strip() if ing_mfg_col else ''
-                            _label = f"{_mfg} — {_nm_s}" if _mfg else _nm_s
-                            ing_lookup[_iid] = {
-                                'label': _label,
-                                'name': _label,
-                                'raw_name': _nm_s,
-                                'unit': str(r.get(ing_unit_col) or ''),
-                            }
-
-                    # Render rows
-                    working_items = []
-                    row_count = int(st.session_state.get(edit_count_key, 1) or 1)
-                    for i in range(row_count):
-                        base = None
-                        existing = st.session_state.get(edit_items_key, [])
-                        if i < len(existing):
-                            base = existing[i]
-                        default_ing_id = base.get('id_ingredient') if base else None
-
-                        # If we only have a name, try to map to an id
-                        if default_ing_id is None and base and base.get('ingredient_name') and ing_lookup:
-                            name_to_id = {v['name']: k for k, v in ing_lookup.items()}
-                            default_ing_id = name_to_id.get(str(base.get('ingredient_name')))
-
-                        cols_ing = st.columns([5, 3, 2, 1])
-                        with cols_ing[0]:
-                            if ingredient_options:
-                                try:
-                                    idx = ingredient_options.index(default_ing_id) if default_ing_id in ingredient_options else 0
-                                except Exception:
-                                    idx = 0
-                                sel_ing = st.selectbox(
-                                    "Ingredient",
-                                    options=ingredient_options,
-                                    index=idx,
-                                    format_func=lambda x: ing_lookup.get(x, {}).get('name', str(x)),
-                                    key=f"edit_ing_{str(edit_id)}_{i}",
-                                )
-                            else:
-                                # fallback: free text
-                                sel_ing = None
-                                st.text_input(
-                                    "Ingredient",
-                                    value=str(base.get('ingredient_name') if base else ''),
-                                    key=f"edit_ing_name_{str(edit_id)}_{i}",
-                                )
-
-                        with cols_ing[1]:
-                            planned_unit = ''
-                            if sel_ing is not None and sel_ing in ing_lookup:
-                                planned_unit = ing_lookup[sel_ing].get('unit', '')
-                            else:
-                                planned_unit = str(base.get('unit') if base else '')
-
-                            qty_default = float(base.get('quantity') or 0.0) if base else 0.0
-                            qty_val = st.number_input(
-                                f"Quantity ({planned_unit or 'units'})",
-                                min_value=0.0,
-                                value=qty_default,
-                                step=0.1,
-                                key=f"edit_qty_{str(edit_id)}_{i}",
-                            )
-
-                        with cols_ing[2]:
-                            st.text_input(
-                                "Unit",
-                                value=planned_unit,
-                                disabled=True,
-                                key=f"edit_unit_{str(edit_id)}_{i}",
-                            )
-
-                        with cols_ing[3]:
-                            if st.button("🗑️", key=f"edit_rm_{str(edit_id)}_{i}"):
-                                # remove item i
-                                items = st.session_state.get(edit_items_key, [])
-                                if i < len(items):
-                                    items.pop(i)
-                                    st.session_state[edit_items_key] = items
-                                st.session_state[edit_count_key] = max(1, int(st.session_state.get(edit_count_key, 1)) - 1)
-                                st.rerun()
-
-                        # collect row
-                        if ingredient_options:
-                            ing_name = ing_lookup.get(sel_ing, {}).get('raw_name') if sel_ing is not None else ''
-                            unit_val = ing_lookup.get(sel_ing, {}).get('unit') if sel_ing is not None else planned_unit
-                            working_items.append({
-                                'id_ingredient': sel_ing,
-                                'ingredient_name': ing_name,
-                                'quantity': float(qty_val),
-                                'unit': unit_val,
-                            })
-                        else:
-                            ing_name = st.session_state.get(f"edit_ing_name_{str(edit_id)}_{i}", '')
-                            working_items.append({
-                                'id_ingredient': None,
-                                'ingredient_name': ing_name,
-                                'quantity': float(qty_val),
-                                'unit': planned_unit,
-                            })
-
-                    st.session_state[edit_items_key] = working_items
-
-                    if st.button("➕ Add Ingredient", key=f"edit_add_ing_{str(edit_id)}"):
-                        st.session_state[edit_count_key] = int(st.session_state.get(edit_count_key, 1) or 1) + 1
-                        st.rerun()
-
-                    if not st.session_state.get(edit_items_key):
-                        st.warning("No ingredients in this recipe yet. Add at least one ingredient.")
-
-                    # Keep the confirmation UI *right below* the Cancel button
-                    confirm_flag_key = f"confirm_cancel_recipe_edit_{str(edit_id)}"
-                    if confirm_flag_key not in st.session_state:
-                        st.session_state[confirm_flag_key] = False
-
-                    if cancel:
-                        st.session_state[confirm_flag_key] = True
-                        st.rerun()
-
-                    if st.session_state.get(confirm_flag_key):
-                        st.warning("Confirm cancel? Unsaved changes will be lost.")
-                        cc1, cc2 = st.columns(2)
-                        with cc1:
-                            if st.button("✅ Yes, discard", key=f"confirm_cancel_yes_{str(edit_id)}", use_container_width=True):
-                                st.session_state[confirm_flag_key] = False
-                                st.session_state.edit_recipe = None
-                                st.rerun()
-                        with cc2:
-                            if st.button("↩️ No, keep editing", key=f"confirm_cancel_no_{str(edit_id)}", use_container_width=True):
-                                st.session_state[confirm_flag_key] = False
-                                st.rerun()
-
-                    if save:
-                        # reset any pending cancel confirmation
-                        try:
-                            st.session_state[confirm_flag_key] = False
-                        except Exception:
-                            pass
-                        # Build update dict with common columns (update_data will ignore unknown cols)
-                        update_dict = {
-                            'name': new_name,
-                            'recipe_name': new_name,
-                            'style': new_style,
-                            'beer_style': new_style,
-                            'description': new_desc,
-                            'notes': new_desc,
-                            'batch_volume': new_batch,
-                            'batch_size': new_batch,
-                            'efficiency': new_eff,
-                            'brewhouse_efficiency': new_eff,
-                            'brew_efficiency': new_eff,
-                            'bh_efficiency': new_eff,
-                            'efficiency_pct': new_eff,
-                            'efficiency_percent': new_eff,
-                            'og': new_og,
-                            'target_og': new_og,
-                            'og_target': new_og,
-                            'og_planned': new_og,
-                            'original_gravity': new_og,
-                            'og_plato': new_og,
-                            'fg': new_fg,
-                            'target_fg': new_fg,
-                            'fg_target': new_fg,
-                            'fg_planned': new_fg,
-                            'final_gravity': new_fg,
-                            'fg_plato': new_fg,
-                            'ibus': new_ibu,
-                            'target_ibu': new_ibu,
-                            'ibu_target': new_ibu,
-                            'ibu': new_ibu,
-                            'ebc': new_ebc,
-                            'target_ebc': new_ebc,
-                            'ebc_target': new_ebc,
-                            'color_ebc': new_ebc,
-                            'srm': new_ebc,
-                            'brewery_id': new_brewery,
-                            'id_brewery': new_brewery,
-                            'target_brewery_id': new_brewery,
-                            'id_target_brewery': new_brewery,
-                            'brewery_target_id': new_brewery,
-                            'id_brewery_target': new_brewery,
-                            'target_brewery': new_brewery_name,  # some schemas store name here
-                            'brewery_target': new_brewery_name,
-                            'brewery_name': new_brewery_name,
-                            'target_brewery_name': new_brewery_name,
-                            'brewery_target_name': new_brewery_name,
-                        }
-
-                        # Compute and store ABV (rounded to 1 decimal) when possible
-                        try:
-                            if new_og is not None and new_fg is not None:
-                                _ogv = float(new_og)
-                                _fgv = float(new_fg)
-                                _abv = (_ogv - _fgv) * 0.524
-                                _abv = round(_abv, 1)
-                                update_dict.update({
-                                    'abv': _abv,
-                                    'abv_pct': _abv,
-                                    'abv_percent': _abv,
-                                    'alcohol_by_volume': _abv,
-                                })
-                        except Exception:
-                            pass
-
-                        # Determine recipes table id column
-                        engine = get_engine()
-                        dialect = engine.dialect.name.lower()
-                        recipes_cols = get_table_columns_cached('recipes', dialect) or []
-                        recipes_id_col = None
-                        for cand in ['id_recipe', 'id_receipt', 'id']:
-                            if cand.lower() in set([c.lower() for c in recipes_cols]):
-                                recipes_id_col = cand
-                                break
-                        if not recipes_id_col:
-                            recipes_id_col = 'id_recipe'
-
-                        
-
-                        # --- Update recipe_items to match edited ingredient list ---
-                        try:
-                            recipe_items_cols = get_table_columns_cached('recipe_items', dialect) or []
-                            items_fk_col = _first_existing(recipe_items_cols, ['recipe_id', 'id_recipe', 'id_receipt', 'recipe', 'recipe_fk', 'fk_recipe']) or 'recipe_id'
-                            items_ing_name_col = _first_existing(recipe_items_cols, ['ingredient_name', 'ingredient', 'name', 'item_name', 'ingredient_desc', 'ingredient_description']) or 'ingredient_name'
-                            items_ing_id_col = _first_existing(recipe_items_cols, ['id_ingredient', 'ingredient_id', 'ing_id', 'fk_ingredient'])
-                            items_qty_col = _first_existing(recipe_items_cols, ['quantity']) or 'quantity'
-                            items_unit_col = _first_existing(recipe_items_cols, ['unit']) or 'unit'
-
-                            # Remove existing items for this recipe
-                            try:
-                                delete_data('recipe_items', f"{items_fk_col} = :rid", {'rid': edit_id})
-                            except Exception:
-                                delete_data('recipe_items', f"CAST({items_fk_col} AS TEXT) = :rid", {'rid': str(edit_id)})
-
-                            # Re-insert current list
-                            _items = st.session_state.get(f"edit_recipe_items_{str(edit_id)}", []) or []
-                            for it in _items:
-                                if not it or float(it.get('quantity') or 0) <= 0:
-                                    continue
-                                row = {
-                                    items_fk_col: edit_id,
-                                    items_ing_name_col: it.get('ingredient_name'),
-                                    items_qty_col: float(it.get('quantity') or 0),
-                                    items_unit_col: it.get('unit') or '',
-                                }
-                                if items_ing_id_col:
-                                    row[items_ing_id_col] = it.get('id_ingredient')
-                                insert_data('recipe_items', row)
-                        except Exception as _e:
-                            st.error(f"Could not update recipe ingredients: {_e}")
-
-                        # Update recipe row (handle id-type differences across DBs)
-                        updated_rows = 0
-                        try:
-                            updated_rows = update_data('recipes', update_dict, f"{recipes_id_col} = :rid", {'rid': edit_id})
-                        except Exception:
-                            updated_rows = 0
-
-                        if updated_rows == 0:
-                            # Fallback: compare as TEXT (helps when DB column is numeric but edit_id is a string)
-                            updated_rows = update_data('recipes', update_dict, f"CAST({recipes_id_col} AS TEXT) = :rid", {'rid': str(edit_id)})
-                        st.success('Recipe updated!')
-                        st.session_state.edit_recipe = None
-                        # refresh
-                        data = get_all_data()
-                        st.rerun()
-
-        
-        if not recipes_df.empty:
-            # Filtros
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                recipe_search = st.text_input("Search Recipes", key="recipe_search")
-            with col2:
-                style_filter = st.selectbox(
-                    "Filter by Style",
-                    (["All Styles"] + sorted(recipes_df[_col(recipes_df,'style','beer_style')].dropna().unique().tolist()) if _col(recipes_df,'style','beer_style') else ["All Styles"]),
-                    key="style_filter"
-                )
-            with col3:
-                brewery_filter = st.selectbox(
-                    "Filter by Brewery",
-                    ["All Breweries"] + sorted(recipes_df['brewery_name'].dropna().unique().tolist()) if 'brewery_name' in recipes_df.columns else ["All Breweries"],
-                    key="brewery_filter_recipe"
-                )
-            
-            # Aplicar filtros
-            filtered_recipes = recipes_df.copy()
-            name_col = _col(filtered_recipes, 'name', 'recipe_name')
-            style_col = _col(filtered_recipes, 'style', 'beer_style')
-            if recipe_search and (name_col or style_col):
-                mask = False
-                if name_col:
-                    mask = mask | filtered_recipes[name_col].astype(str).str.contains(recipe_search, case=False, na=False)
-                if style_col:
-                    mask = mask | filtered_recipes[style_col].astype(str).str.contains(recipe_search, case=False, na=False)
-                filtered_recipes = filtered_recipes[mask]
-            if style_filter != "All Styles" and style_col:
-                filtered_recipes = filtered_recipes[filtered_recipes[style_col] == style_filter]
-            if brewery_filter != "All Breweries" and 'brewery_name' in filtered_recipes.columns:
-                filtered_recipes = filtered_recipes[filtered_recipes['brewery_name'] == brewery_filter]
-            
-            # Mostrar receitas
-            if not filtered_recipes.empty:
-                for idx, recipe in filtered_recipes.iterrows():
-                    recipe_name = recipe.get('name', recipe.get('recipe_name', 'Recipe'))
-                    recipe_style = recipe.get('style', recipe.get('beer_style', 'N/A'))
-                    with st.expander(f"🍺 {recipe_name} - {recipe_style}", expanded=False):
-                        col_left, col_right = st.columns([2, 1])
-                        
-                        with col_left:
-                            # Informações básicas
-                            # Batch size (robust against schema differences + NaN)
-                            batch_val = recipe.get('batch_volume', recipe.get('batch_size'))
-                            if batch_val is None or str(batch_val) == 'nan':
-                                for _k in ['batch_l','batch_volume_l','batch_volume_liters','volume_l','volume']:
-                                    if _k in recipe.index and recipe.get(_k) is not None and str(recipe.get(_k)) != 'nan':
-                                        batch_val = recipe.get(_k)
-                                        break
-                            batch_txt = f"{batch_val}L" if batch_val is not None and str(batch_val) != 'nan' else 'N/A'
-                            st.write(f"**Batch Size:** {batch_txt}")
-
-                            eff_val = recipe.get('efficiency', recipe.get('brewhouse_efficiency', recipe.get('brew_efficiency', recipe.get('bh_efficiency'))))
-                            eff_txt = f"{eff_val}%" if eff_val is not None and str(eff_val) != 'nan' else 'N/A'
-                            st.write(f"**Efficiency:** {eff_txt}")
-
-                            # Brewery name: use stored name if present, else map from breweries table
-                            brew_name = recipe.get('brewery_name', recipe.get('target_brewery_name', recipe.get('brewery_target_name', recipe.get('target_brewery', recipe.get('brewery_target')))))
-                            if brew_name is None or str(brew_name) == 'nan' or str(brew_name).strip() == '':
-                                bid = recipe.get('brewery_id', recipe.get('id_brewery', recipe.get('target_brewery_id', recipe.get('id_target_brewery', recipe.get('brewery_target_id', recipe.get('id_brewery_target'))))))
-                                breweries_df = data.get('breweries', pd.DataFrame())
-                                b_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-                                b_name_col = _col(breweries_df, 'name', 'brewery_name')
-                                if bid is not None and not breweries_df.empty and b_id_col and b_name_col:
-                                    mm = breweries_df[breweries_df[b_id_col].astype(str) == str(bid)]
-                                    if not mm.empty:
-                                        brew_name = mm.iloc[0][b_name_col]
-                            st.write(f"**Target Brewery:** {brew_name if brew_name is not None and str(brew_name) != 'nan' else 'N/A'}")
-                            
-                            # Estatísticas da cerveja
-                            if any(k in recipe.index for k in ['og','fg','ibus','ibu','ebc','srm','original_gravity','final_gravity','og_plato','fg_plato']):
-                                st.write("**Beer Stats:**")
-                                col_stats1, col_stats2 = st.columns(2)
-                                with col_stats1:
-                                    og_val = recipe.get('og', recipe.get('original_gravity', recipe.get('og_plato')))
-                                    if og_val is not None and str(og_val) != 'nan':
-                                        st.write(f"OG: {og_val}°P")
-                                    fg_val = recipe.get('fg', recipe.get('final_gravity', recipe.get('fg_plato')))
-                                    if fg_val is not None and str(fg_val) != 'nan':
-                                        st.write(f"FG: {fg_val}°P")
-                                with col_stats2:
-                                    ibu_val = recipe.get('ibus', recipe.get('ibu'))
-                                    if ibu_val is not None and str(ibu_val) != 'nan':
-                                        st.write(f"IBU: {ibu_val}")
-                                    col_val = recipe.get('ebc', recipe.get('color_ebc', recipe.get('srm')))
-                                    if col_val is not None and str(col_val) != 'nan':
-                                        st.write(f"Color: {col_val} EBC")                                # ABV (supports either stored 'abv' or derived from OG/FG)
-                                abv_stored = recipe.get('abv')
-                                if abv_stored is not None and str(abv_stored) != 'nan':
-                                    try:
-                                        st.write(f"**ABV:** {float(abv_stored):.1f}%")
-                                    except Exception:
-                                        st.write(f"**ABV:** {abv_stored}%")
-                                else:
-                                    og_calc = recipe.get('og', recipe.get('original_gravity', recipe.get('og_plato')))
-                                    fg_calc = recipe.get('fg', recipe.get('final_gravity', recipe.get('fg_plato')))
-                                    if og_calc and fg_calc:
-                                        abv = (float(og_calc) - float(fg_calc)) * 0.524
-                                        st.write(f"**ABV:** {abv:.1f}%")
-                            # Description / notes (supports Postgres legacy 'notes' column)
-                            desc = recipe.get('description', recipe.get('notes', ''))
-                            if desc is not None and str(desc) != 'nan' and str(desc).strip() != '':
-                                st.write("**Description / Notes:**")
-                                st.write(desc)
-                        with col_right:
-                            # Ações
-                            st.write("**Actions:**")
-
-                            # Robust recipe id (supports older typo `id_receipt` and proper `id_recipe`)
-                            recipe_id = recipe.get('id_recipe', recipe.get('id_receipt', recipe.get('id')))
-                            if recipe_id is None:
-                                recipe_id = idx
-                            recipe_id_str = str(recipe_id)
-
-                            if st.button("📋 Create Batch", key=f"brew_{recipe_id_str}", use_container_width=True):
-                                st.session_state['recipe_to_brew'] = recipe_id
-                                st.rerun()
-
-                            if st.button("📝 Edit", key=f"edit_{recipe_id_str}", use_container_width=True):
-                                st.session_state['edit_recipe'] = recipe_id
-                                st.rerun()
-
-                            if st.button("🗑️ Delete", key=f"delete_{recipe_id_str}", use_container_width=True):
-                                st.session_state.delete_confirmation = {"type": "recipe", "id": recipe_id, "name": recipe.get('name', '')}
-                                st.rerun()
-
-                        # Ingredients
-                        st.write("**Ingredients:**")
-                        recipe_items = get_recipe_items_for_recipe(recipe_id)
-
-                        if recipe_items is not None and not recipe_items.empty:
-                            ingredients_df = data.get("ingredients", pd.DataFrame())
-                            ing_id_col = _col(ingredients_df, 'id_ingredient', 'ingredient_id', 'id')
-                            ing_name_col = _col(ingredients_df, 'name', 'ingredient_name', 'ingredient')
-
-                            it_ing_name_col = _col(recipe_items, 'ingredient_name', 'ingredient', 'name', 'item_name', 'ingredient_desc', 'ingredient_description')
-                            it_ing_id_col = _col(recipe_items, 'id_ingredient', 'ingredient_id', 'ing_id', 'fk_ingredient')
-                            it_qty_col = _col(recipe_items, 'quantity')
-                            it_unit_col = _col(recipe_items, 'unit')
-
-                            for _, item in recipe_items.iterrows():
-                                ingredient_name = "Unknown"
-
-                                if it_ing_name_col and pd.notna(item.get(it_ing_name_col)) and str(item.get(it_ing_name_col)).strip():
-                                    ingredient_name = str(item.get(it_ing_name_col))
-                                elif ingredients_df is not None and not ingredients_df.empty and it_ing_id_col and ing_id_col and ing_name_col:
-                                    ing = ingredients_df[ingredients_df[ing_id_col].astype(str) == str(item.get(it_ing_id_col))]
-                                    if not ing.empty:
-                                        ingredient_name = str(ing.iloc[0][ing_name_col])
-
-                                qty = item.get(it_qty_col) if it_qty_col else ''
-                                unit = str(item.get(it_unit_col) or 'units') if it_unit_col else 'units'
-                                st.write(f"- {ingredient_name}: {qty} {unit}")
-                        else:
-                            st.write("No ingredients defined")
-        else:
-            st.info("No recipes available. Create your first recipe!")
-    
-    with tab_create:
-        st.subheader("➕ Create New Recipe")
-        
-        # Formulário em duas colunas
-        col_left, col_right = st.columns(2)
-        
-        with col_left:
-            recipe_name = st.text_input("Recipe Name*", key="new_recipe_name")
-            recipe_style = st.selectbox(
-                "Beer Style*",
-                ["American Pale Ale", "IPA", "Stout", "Porter", "Lager", "Pilsner", 
-                 "Wheat Beer", "Sour", "Belgian Ale", "Other"],
-                key="new_recipe_style"
-            )
-            
-            # Selecionar cervejaria
-            breweries_df = data.get("breweries", pd.DataFrame())
-            if not breweries_df.empty:
-                brewery_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-                brewery_name_col = _col(breweries_df, 'name', 'brewery_name')
-                if not (brewery_id_col and brewery_name_col):
-                    st.error('Breweries table is missing id/name columns.')
-                    # st.stop()  # disabled
-                brewery_options = {row[brewery_id_col]: row[brewery_name_col] for _, row in breweries_df.iterrows()}
-                selected_brewery = st.selectbox(
-                    "Target Brewery*",
-                    options=list(brewery_options.keys()),
-                    format_func=lambda x: brewery_options[x],
-                    key="new_recipe_brewery"
-                )
-                brewery_name = brewery_options[selected_brewery]
-            else:
-                selected_brewery = 1
-                brewery_name = "Main Brewery"
-                st.warning("No breweries found. Using default.")
-            
-            batch_volume = st.number_input("Batch Volume (L)*", min_value=1.0, value=20.0, step=0.5, key="new_batch_volume")
-            efficiency = st.slider("Brewing Efficiency (%)", 50, 100, 75, key="new_efficiency")
-        
-        with col_right:
-            # Parâmetros da cerveja
-            st.write("**Beer Parameters:**")
-            og = st.number_input("Original Gravity (°P)*", min_value=1.0, max_value=30.0, value=12.0, step=0.1, key="new_og")
-            fg = st.number_input("Final Gravity (°P)*", min_value=0.0, max_value=20.0, value=3.0, step=0.1, key="new_fg")
-            
-            # Calcular ABV automaticamente
-            if og and fg:
-                abv = (og - fg) * 0.524
-                st.info(f"**Estimated ABV:** {abv:.1f}%")
-            
-            col_params1, col_params2 = st.columns(2)
-            with col_params1:
-                ibus = st.number_input("IBUs", min_value=0, value=30, step=1, key="new_ibus")
-            with col_params2:
-                ebc = st.number_input("Color (EBC)", min_value=0, value=20, step=1, key="new_ebc")
-        
-        # Descrição
-        description = st.text_area("Recipe Description", 
-                                 placeholder="Describe the beer style, flavor profile, brewing notes...",
-                                 height=100,
-                                 key="new_description")
-        
-        # Seção de ingredientes
-        st.markdown("---")
-        st.subheader("🍻 Recipe Ingredients")
-        
-        ingredients_df = data.get("ingredients", pd.DataFrame())
-        if not ingredients_df.empty:
-            ing_label_map = _ingredient_name_label_map(ingredients_df)
-            # Controle dinâmico de ingredientes
-            if 'recipe_ingredient_count' not in st.session_state:
-                st.session_state.recipe_ingredient_count = 1
-            
-            ingredient_list = []
-            
-            for i in range(st.session_state.recipe_ingredient_count):
-                st.write(f"**Ingredient {i+1}**")
-                col_ing1, col_ing2, col_ing3, col_ing4 = st.columns([3, 2, 2, 1])
-                
-                with col_ing1:
-                    # Agrupar ingredientes por categoria
-                    ing_cat_col = _col(ingredients_df, 'category', 'type', 'ingredient_type')
-                    ing_name_col = _col(ingredients_df, 'name', 'ingredient', 'ingredient_name')
-                    if ing_cat_col:
-                        ingredient_categories = sorted(ingredients_df[ing_cat_col].dropna().unique())
-                    else:
-                        ingredient_categories = []
-                    selected_category = st.selectbox(
-                        "Category",
-                        ["All"] + ingredient_categories,
-                        key=f"ing_cat_{i}"
-                    )
-                    
-                    # Filtrar ingredientes por categoria
-                    if selected_category == "All":
-                        if ing_name_col:
-                            available_ingredients = ingredients_df[ing_name_col].astype(str).tolist()
-                        else:
-                            available_ingredients = []
-                    else:
-                        if ing_name_col and ing_cat_col:
-                            available_ingredients = ingredients_df[ingredients_df[ing_cat_col].astype(str) == str(selected_category)][ing_name_col].astype(str).tolist()
-                        else:
-                            available_ingredients = []
-                    
-                    selected_ingredient = st.selectbox(
-                        "Ingredient",
-                        [""] + available_ingredients,
-                        format_func=lambda x: ing_label_map.get(str(x), str(x)) if str(x) else "",
-                        key=f"ing_{i}"
-                    )
-                
-                with col_ing2:
-                    if selected_ingredient:
-                        # Obter unidade do ingrediente
-                        if ing_name_col:
-                            ing_info = ingredients_df[ingredients_df[ing_name_col].astype(str) == str(selected_ingredient)].iloc[0]
-                        else:
-                            ing_info = pd.Series()
-                        unit = ing_info['unit']
-                        quantity = st.number_input(
-                            f"Amount ({unit})",
-                            min_value=0.0,
-                            value=0.0,
-                            step=0.1,
-                            key=f"qty_{i}"
-                        )
-                    else:
-                        quantity = 0.0
-                        unit = ""
-                
-                with col_ing3:
-                    if selected_ingredient and quantity > 0:
-                        # Mostrar custo estimado
-                        unit_cost = ing_info.get('unit_cost', 0)
-                        total_cost = unit_cost * quantity
-                        st.write(f"**Cost:** ${total_cost:.2f}")
-                        
-                        # Verificar estoque
-                        stock = ing_info.get('stock', 0)
-                        if quantity > stock:
-                            st.error(f"⚠️ Low stock: {stock} {unit}")
-                        else:
-                            st.success("✓ In stock")
-                
-                with col_ing4:
-                    # Botão para remover ingrediente
-                    if i > 0:  # No remover o primeiro
-                        if st.button("🗑️", key=f"remove_{i}"):
-                            st.session_state.recipe_ingredient_count -= 1
-                            st.rerun()
-                
-                if selected_ingredient and quantity > 0:
-                    ingredient_list.append({
-                        'id_ingredient': ing_info['id'],
-                        'name': selected_ingredient,
-                        'quantity': quantity,
-                        'unit': unit,
-                        'unit_cost': unit_cost,
-                        'total_cost': total_cost
-                    })
-            
-            # Botão para adicionar mais ingredientes
-            if st.button("➕ Add Another Ingredient", key="add_another_ing"):
-                st.session_state.recipe_ingredient_count += 1
-                st.rerun()
-            
-            # Summary dos ingredientes
-            if ingredient_list:
-                st.markdown("---")
-                st.subheader("📋 Ingredients Summary")
-                
-                total_cost = sum(item['total_cost'] for item in ingredient_list)
-                total_ingredients = len(ingredient_list)
-                
-                col_sum1, col_sum2, col_sum3 = st.columns(3)
-                with col_sum1:
-                    st.metric("Total Ingredients", total_ingredients)
-                with col_sum2:
-                    st.metric("Total Recipe Cost", f"${total_cost:.2f}")
-                with col_sum3:
-                    cost_per_liter = total_cost / batch_volume if batch_volume > 0 else 0
-                    st.metric("Cost per Liter", f"${cost_per_liter:.2f}")
-                
-                # Tabela de resumo
-                summary_df = pd.DataFrame([
-                    {
-                        'Ingredient': item['name'],
-                        'Amount': f"{item['quantity']} {item['unit']}",
-                        'Unit Cost': f"${item['unit_cost']:.2f}",
-                        'Total Cost': f"${item['total_cost']:.2f}"
-                    }
-                    for item in ingredient_list
-                ])
-                st.dataframe(summary_df, use_container_width=True)
-        else:
-            st.warning("No ingredients available. Please add ingredients first in the Ingredients page.")
-            ingredient_list = []
-        
-        # Botão para criar receita
-        if st.button("📋 Create Recipe", type="primary", use_container_width=True, key="create_recipe_final"):
-            if not recipe_name:
-                st.error("Recipe name is required!")
-            elif not ingredient_list:
-                st.error("Please add at least one ingredient!")
-            elif fg >= og:
-                st.error("Final Gravity must be lower than Original Gravity!")
-            else:
-                # Criar registro da receita
-                new_recipe = build_recipe_insert_dict(
-                    recipe_name=recipe_name,
-                    recipe_style=recipe_style,
-                    batch_volume=batch_volume,
-                    efficiency=efficiency,
-                    og=og,
-                    fg=fg,
-                    ibus=ibus,
-                    ebc=ebc,
-                    selected_brewery=selected_brewery,
-                    brewery_name=brewery_name,
-                    description=description,
-                )
-
-                # Inserir receita
-                recipe_id = insert_data("recipes", new_recipe)
-                
-                # Add ingredientes à tabela recipe_items
-                for item in ingredient_list:
-                    new_recipe_item = {
-                        # support both legacy (typo) and current schemas
-                        'recipe_id': recipe_id,
-                        'id_recipe': recipe_id,
-                        'id_receipt': recipe_id,
-                        'ingredient_name': item.get('name'),
-                        'id_ingredient': item.get('id_ingredient'),
-                        'quantity': item.get('quantity'),
-                        'unit': item.get('unit'),
-                    }
-                    
-                    insert_data("recipe_items", new_recipe_item)
-                
-                # Clear estado
-                st.session_state.recipe_ingredient_count = 1
-                
-                # Atualizar dados
-                data = get_all_data()
-                st.success(f"✅ Recipe '{recipe_name}' created successfully!")
-                st.rerun()
-    
-    with tab_import:
-        st.subheader("📤 Import Recipes")
-        
-        st.info("""
-        **Import recipes from Excel or CSV files**
-        
-        Supported formats:
-        - Excel files (.xlsx, .xls) with recipe sheets
-        - CSV files with recipe data
-        - BeerXML files (coming soon)
-        """)
-        
-        uploaded_recipe_file = st.file_uploader(
-            "Choose recipe file",
-            type=['xlsx', 'xls', 'csv'],
-            key="recipe_upload"
-        )
-        
-        if uploaded_recipe_file:
-            try:
-                if uploaded_recipe_file.name.endswith('.csv'):
-                    recipe_df = pd.read_csv(uploaded_recipe_file)
-                else:
-                    # Para Excel, tentar ler a primeira sheet
-                    recipe_df = pd.read_excel(uploaded_recipe_file)
-                
-                st.success(f"Successfully loaded {len(recipe_df)} recipes")
-                
-                # Pré-visualização
-                st.write("**Preview of imported recipes:**")
-                st.dataframe(recipe_df.head(), use_container_width=True)
-                
-                # Mapeamento de colunas
-                st.write("**Column Mapping**")
-                st.write("Map your file columns to the required recipe fields:")
-                
-                required_fields = ['name', 'style', 'batch_volume', 'og', 'fg']
-                file_columns = recipe_df.columns.tolist()
-                
-                column_mapping = {}
-                for field in required_fields:
-                    column_mapping[field] = st.selectbox(
-                        f"Select column for '{field}'",
-                        [""] + file_columns,
-                        key=f"map_{field}"
-                    )
-                
-                # Botão de importação
-                if st.button("Import Recipes", type="primary", key="import_recipes_btn"):
-                    if all(column_mapping.values()):
-                        # Processar importação
-                        imported_count = 0
-                        
-                        for _, row in recipe_df.iterrows():
-                            # Criar registro da receita
-                            recipe_data = {
-                                'name': row[column_mapping['name']],
-                                'style': row[column_mapping['style']],
-                                'batch_volume': float(row[column_mapping['batch_volume']]),
-                                'og': float(row[column_mapping['og']]),
-                                'fg': float(row[column_mapping['fg']])
-                            }
-                            
-                            # Add campos opcionais se disponíveis
-                            optional_fields = ['ibus', 'ebc', 'description', 'efficiency']
-                            for field in optional_fields:
-                                if field in file_columns:
-                                    recipe_data[field] = row[field]
-                            
-                            # Inserir receita
-                            insert_data("recipes", recipe_data)
-                            imported_count += 1
-                        
-                        data = get_all_data()
-                        st.success(f"✅ Successfully imported {imported_count} recipes!")
-                        st.rerun()
-                    else:
-                        st.error("Please map all required fields!")
-            except Exception as e:
-                st.error(f"Error loading file: {e}")
-    
-    with tab_analyze:
-        st.subheader("📊 Recipe Analysis")
-        
-        if not recipes_df.empty:
-            # Estatísticas gerais
-            col_stats1, col_stats2, col_stats3, col_stats4 = st.columns(4)
-            with col_stats1:
-                total_recipes = len(recipes_df)
-                st.metric("Total Recipes", total_recipes)
-            with col_stats2:
-                style_col = _col(recipes_df, 'style', 'beer_style')
-                og_col = _col(recipes_df, 'og', 'original_gravity', 'og_plato')
-                fg_col = _col(recipes_df, 'fg', 'final_gravity', 'fg_plato')
-                ibu_col = _col(recipes_df, 'ibus', 'ibu')
-                name_col = _col(recipes_df, 'name', 'recipe_name')
-
-                unique_styles = recipes_df[style_col].nunique() if style_col else 0
-                st.metric("Unique Styles", unique_styles)
-            with col_stats3:
-                batch_col = next((c for c in ['batch_volume', 'batch_size', 'batch_l', 'volume_l', 'volume'] if c in recipes_df.columns), None)
-                if batch_col is not None:
-                    avg_batch_size = pd.to_numeric(recipes_df[batch_col], errors='coerce').mean()
-                    st.metric("Avg Batch Size", f"{avg_batch_size:.1f}L" if pd.notna(avg_batch_size) else "N/A")
-                else:
-                    st.metric("Avg Batch Size", "N/A")
-            with col_stats4:
-                avg_abv = (((pd.to_numeric(recipes_df[og_col], errors='coerce') - pd.to_numeric(recipes_df[fg_col], errors='coerce')) * 0.524).mean() if (og_col and fg_col) else float('nan'))
-                st.metric("Avg ABV", f"{avg_abv:.1f}%")
-            
-            # Gráfico de distribuição por estilo
-            st.markdown("---")
-            st.write("**Distribution by Beer Style**")
-            
-            style_dist = (recipes_df[style_col].value_counts() if style_col else pd.Series(dtype=int))
-            fig_style = go.Figure(data=[
-                go.Bar(
-                    x=style_dist.index,
-                    y=style_dist.values,
-                    marker_color='#4caf50'
-                )
-            ])
-            fig_style.update_layout(
-                title="Recipes by Beer Style",
-                xaxis_title="Beer Style",
-                yaxis_title="Number of Recipes",
-                height=400
-            )
-            st.plotly_chart(fig_style, use_container_width=True)
-            
-            # Análise de parâmetros
-            st.markdown("---")
-            st.write("**Beer Parameters Analysis**")
-            
-            col_param1, col_param2 = st.columns(2)
-            with col_param1:
-                # Scatter plot OG vs FG
-                fig_og_fg = go.Figure(data=[
-                    go.Scatter(
-                        x=pd.to_numeric(recipes_df[og_col], errors='coerce') if og_col else None,
-                        y=pd.to_numeric(recipes_df[fg_col], errors='coerce') if fg_col else None,
-                        mode='markers',
-                        marker=dict(size=10, color=pd.to_numeric(recipes_df[ibu_col], errors='coerce') if ibu_col else None, colorscale='Viridis'),
-                        text=recipes_df[name_col] if name_col else None,
-                        hovertemplate='<b>%{text}</b><br>OG: %{x}°P<br>FG: %{y}°P<extra></extra>'
-                    )
-                ])
-                fig_og_fg.update_layout(
-                    title="OG vs FG Scatter Plot",
-                    xaxis_title="Original Gravity (°P)",
-                    yaxis_title="Final Gravity (°P)",
-                    height=400
-                )
-                st.plotly_chart(fig_og_fg, use_container_width=True)
-            
-            with col_param2:
-                # Histograma de ABV
-                abv_values = ((pd.to_numeric(recipes_df[og_col], errors='coerce') - pd.to_numeric(recipes_df[fg_col], errors='coerce')) * 0.524) if (og_col and fg_col) else pd.Series(dtype=float)
-                fig_abv = go.Figure(data=[
-                    go.Histogram(
-                        x=abv_values,
-                        nbinsx=20,
-                        marker_color='#2196f3'
-                    )
-                ])
-                fig_abv.update_layout(
-                    title="ABV Distribution",
-                    xaxis_title="ABV (%)",
-                    yaxis_title="Number of Recipes",
-                    height=400
-                )
-                st.plotly_chart(fig_abv, use_container_width=True)
-            
-            # Tabela de custos (se houver ingredientes)
-            recipe_items_df = data.get("recipe_items", pd.DataFrame())
-            if not recipe_items_df.empty:
-                st.markdown("---")
-                st.write("**Recipe Cost Analysis**")
-                
-                # Calcular custos estimados para cada receita
-                recipe_costs = []
-                for _, recipe in recipes_df.iterrows():
-                    recipe_id = recipe.get('id_recipe', recipe.get('id_receipt', recipe.get('id')))
-                    recipe_id_str = str(recipe_id)
-                    ri_recipe_col = _col(recipe_items_df, 'recipe_id', 'id_recipe', 'id_receipt')
-                    recipe_items = recipe_items_df.copy()
-                    if ri_recipe_col:
-                        recipe_items = recipe_items[recipe_items[ri_recipe_col].astype(str) == recipe_id_str]
-                    else:
-                        recipe_items = pd.DataFrame()
-                    
-                    total_cost = 0
-                    for _, item in recipe_items.iterrows():
-                        ingredients_df = data.get("ingredients", pd.DataFrame())
-                        if not ingredients_df.empty:
-                            ing_id_col = _col(ingredients_df, 'id_ingredient', 'id')
-                            ing_name_col = _col(ingredients_df, 'name')
-                            it_ing_id_col = _col(recipe_items_df, 'id_ingredient', 'ingredient_id')
-                            it_ing_name_col = _col(recipe_items_df, 'ingredient_name', 'ingredient')
-                            if it_ing_name_col and ing_name_col:
-                                ing = ingredients_df[ingredients_df[ing_name_col].astype(str) == str(item.get(it_ing_name_col))]
-                            elif it_ing_id_col and ing_id_col:
-                                ing = ingredients_df[ingredients_df[ing_id_col].astype(str) == str(item.get(it_ing_id_col))]
-                            else:
-                                ing = pd.DataFrame()
-                            if not ing.empty:
-                                unit_cost = _ingredient_effective_unit_cost(ing.iloc[0])
-                                total_cost += float(unit_cost or 0) * float(item.get('quantity', 0) or 0)
-                    
-                    batch_vol = pd.to_numeric(recipe.get('batch_volume', recipe.get('batch_size', 0)), errors='coerce')
-                    batch_vol = float(batch_vol) if pd.notna(batch_vol) else 0.0
-
-                    recipe_costs.append({
-                        'Recipe': recipe['name'],
-                        'Batch Volume (L)': batch_vol,
-                        'Total Cost': total_cost,
-                        'Cost per Liter': total_cost / batch_vol if batch_vol > 0 else 0
-                    })
-                
-                if recipe_costs:
-                    cost_df = pd.DataFrame(recipe_costs)
-                    st.dataframe(cost_df.sort_values('Cost per Liter', ascending=False), use_container_width=True)
-        else:
-            st.info("No recipes available for analysis. Create some recipes first!")
-    
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# -----------------------------
-
-# -----------------------------
-# -----------------------------
-# Production Page (Orders + Actions)
-# -----------------------------
-elif page == "Production":
-    st.title("🏭 Production")
-
-    data = get_all_data()
-
+                if r["status"] != "Done" and st.button("Done", key=f"tk_{r['id_task']}", icon=":material/check:"):
+                    def go_(i=r["id_task"]):
+                        with tx() as t:
+                            t.update("tasks", i, {"status": "Done", "done_date": today()})
+                    act(go_, f"{r['title']} done.")
+                if st.button("Delete", key=f"tkx_{r['id_task']}", type="tertiary"):
+                    def rm(i=r["id_task"]):
+                        with tx() as t:
+                            t.delete("tasks", i)
+                    act(rm, "Task deleted.")
+    if locked("add a task"):
+        return
+    with st.form(f"tk_new_{st.session_state.get('tk_n', 0)}"):
+        h("New task")
+        c = st.columns([2, 1.2, 1.4, 1, 1])
+        ti = c[0].text_input("Task")
+        ty = c[1].selectbox("Type", ["Cleaning", "Maintenance", "Quality Check", "Inventory", "Other"])
+        e = c[2].selectbox("Equipment", T("equipment")["name"].tolist(), index=None, placeholder="None")
+        d = c[3].date_input("Due", today() + timedelta(days=1))
+        p = c[4].selectbox("Priority", ["High", "Medium", "Low"], index=1)
+        desc = st.text_input("Description")
+        go2 = st.form_submit_button("Add task", type="primary")
+    if go2:
+        def save():
+            if not ti.strip():
+                raise UserError("Write what needs to be done.")
+            with tx() as t:
+                t.insert("tasks", {"title": ti.strip(), "task_type": ty, "equipment": e or "", "due_date": d, "priority": p, "description": desc, "status": "Open", "created_by": t.user})
+        act(save, "Task added.", lambda _: st.session_state.update(tk_n=st.session_state.get("tk_n", 0) + 1))
+
+
+CLEAN_DAYS = {"Daily": 1, "Weekly": 7, "Monthly": 30}
+
+
+def cal_care():
+    eq = T("equipment")
+    if eq.empty:
+        st.info("Add equipment first.")
+        return
+    occ = occupied()
+
+    def rows(col, limit, verb, fn, empty):
+        v = eq[eq[col].notna() & (eq[col] <= pd.Timestamp(today() + timedelta(days=limit)))].sort_values(col)
+        if v.empty:
+            st.caption(empty)
+        for r in v.to_dict("records"):
+            d = as_date(r[col])
+            with st.container(border=True, horizontal=True, vertical_alignment="center"):
+                st.markdown(f"**{r['name']}**, {r['type']}  \n" + (f":red[{plural((today() - d).days, 'day')} late]" if d < today() else "Today" if d == today() else f"{d:%a %d %b}") + (". In use now." if r["name"] in occ else ""), width="stretch")
+                if can_write() and st.button(verb, key=f"{col}_{r['id_equipment']}", icon=":material/check:"):
+                    act(lambda r=r: fn(r), f"{r['name']}: {verb.lower()}.")
+    a, b = st.columns(2, gap="large")
+    with a:
+        h("Cleaning")
+        st.caption("A tank enters this list when a batch leaves it.")
+
+        def clean(r):
+            n = CLEAN_DAYS.get(r["cleaning_frequency"])
+            with tx() as t:
+                t.update("equipment", r["id_equipment"], {"cleaning_due": today() + timedelta(days=n) if n else None, **({"status": "Ready"} if r["status"] == "Cleaning" else {})})
+        rows("cleaning_due", 7, "Cleaned", clean, "Nothing to clean this week.")
+    with b:
+        h("Service")
+        st.caption("Marking as serviced schedules the next one in 90 days.")
+
+        def serv(r):
+            with tx() as t:
+                t.update("equipment", r["id_equipment"], {"next_maintenance": today() + timedelta(days=90)})
+        rows("next_maintenance", 30, "Serviced", serv, "No service due in 30 days.")
+
+
+# ---------- Equipamentos ----------
+EQ_TYPES = ["Fermentation Tank", "Bright Beer Tank (BBT)", "Serving Tank", "Brew Kettle", "Mash Tun", "Whirlpool", "Heat Exchanger", "Hot Liquor Tank (HLT)", "Cold Liquor Tank (CLT)", "Glycol Unit", "Pump", "Chiller", "Compressor", "Keg Washer", "Can Filler", "Bottling Line", "Labeler", "Filter", "Centrifuge", "Carbonation Stone", "Yeast Brink", "CIP System", "Other"]
+EQ_STATUS = ["Empty", "Ready", "Cleaning", "Operational", "Standby", "Maintenance", "Out of Service"]
+BR_TYPES = ["Production Brewery", "Pilot System", "Taproom Brewery", "Contract Brewery", "Experimental", "Other"]
+
+
+def page_equipment():
+    need("equipment", "breweries", "production_batches", "recipes", "production_events")
+    title("Equipment")
+    sec = sections("eq_sec", ["Tanks", "Equipment", "Breweries"])
+    if sec == "Tanks":
+        tank_board()
+        occ = occupied()
+        if occ and can_write():
+            with st.expander("Release a tank by hand"):
+                st.write("Use this only if a batch is shown in a tank it already left. To move beer, use Transfer in Production.")
+                v = pick("Tank", occ, "rel_v", lambda x: f"{x}, {occ[x]['label']}")
+                if confirm("Release tank", f"Take {occ[v]['label']} out of {v}? The batch stays active without a tank.", "rel_x", "Release"):
+                    def go_():
+                        with tx() as t:
+                            t.update("production_batches", occ[v]["id_batch"], {"current_vessel": ""})
+                            vacate(t, v, today())
+                    act(go_, f"{v} released.")
+    elif sec == "Equipment":
+        equipment_sec()
+    else:
+        breweries_sec()
+
+
+def equipment_sec():
+    eq, br = T("equipment"), T("breweries")
+    bn, occ = dict(zip(br["id_brewery"], br["name"])), occupied()
+    c = st.columns([1.4, 1.4, 2])
+    ty = pick_in(c[0], "Type", ["All", *sorted(x for x in eq["type"].unique() if x)], "eq_t")
+    bb = pick_in(c[1], "Brewery", ["All", *bn], "eq_b", lambda x: bn.get(x, x))
+    v = eq if ty == "All" else eq[eq["type"] == ty]
+    v = v if bb == "All" else v[v["brewery_id"] == bb]
+    v = v.assign(b=v["brewery_id"].map(bn), s=["In Use" if n in occ else ("Empty" if s == "In Use" else s) for n, s in zip(v["name"], v["status"])])
+    table(v, {"name": ("Name", "t"), "type": ("Type", "t"), "capacity_liters": ("Capacity, L", "n0"), "s": ("Status", "t"), "b": ("Brewery", "t"), "manufacturer": ("Manufacturer", "t"), "cleaning_due": ("Cleaning due", "date"), "next_maintenance": ("Service due", "date")}, empty="No equipment yet.")
+    if locked("edit equipment"):
+        return
+    if not bn:
+        st.info("Add a brewery first, in Breweries.")
+        return
+    by = {r["id_equipment"]: r for r in v.to_dict("records")}
+    i = pick("Add or edit equipment", [None, *by], "eq_sel", lambda x: "New equipment" if x is None else by[x]["name"])
+    r, n = by.get(i, {}), st.session_state.get("eq_n", 0)
+    types = list(dict.fromkeys([*EQ_TYPES, *([r["type"]] if r.get("type") else [])]))
+    stats = list(dict.fromkeys([*EQ_STATUS, *([r["status"]] if r.get("status") and r["status"] != "In Use" else [])]))
+    with st.form(f"eq_{i}_{n}"):
+        c = st.columns(4)
+        d = {"name": c[0].text_input("Name", r.get("name", "")), "type": c[1].selectbox("Type", types, index=types.index(r["type"]) if r.get("type") else 0), "capacity_liters": c[2].number_input("Capacity, L", min_value=0.0, value=num(r.get("capacity_liters"), 1000.0), step=10.0),
+             "brewery_id": c[3].selectbox("Brewery", list(bn), format_func=bn.get, index=list(bn).index(r["brewery_id"]) if r.get("brewery_id") in bn else 0)}
+        c = st.columns(4)
+        s = c[0].selectbox("Status", stats, index=stats.index(r["status"]) if r.get("status") in stats else 0, help="In Use is set by the batch in the tank")
+        d.update(manufacturer=c[1].text_input("Manufacturer", r.get("manufacturer", "")), model=c[2].text_input("Model", r.get("model", "")), serial_number=c[3].text_input("Serial number", r.get("serial_number", "")))
+        c = st.columns(4)
+        fq = ["After each use", "Daily", "Weekly", "Monthly", "As needed"]
+        d.update(material=c[0].text_input("Material", r.get("material", "") or "Stainless Steel"), cleaning_frequency=c[1].selectbox("Cleaning", fq, index=fq.index(r["cleaning_frequency"]) if r.get("cleaning_frequency") in fq else 0),
+                 install_date=c[2].date_input("Installed", as_date(r.get("install_date"))), next_maintenance=c[3].date_input("Next service", as_date(r.get("next_maintenance"))))
+        c = st.columns([1, 1, 1, 1])
+        d.update(pressure_rating=c[0].number_input("Pressure rating, psi", min_value=0.0, value=num(r.get("pressure_rating"), None), step=0.5), has_jacket=int(c[1].checkbox("Cooling jacket", num(r.get("has_jacket")) > 0)), has_sight_glass=int(c[2].checkbox("Sight glass", num(r.get("has_sight_glass")) > 0)),
+                 notes=st.text_area("Notes", r.get("notes", ""), height=70))
+        go_ = st.form_submit_button("Save equipment", type="primary")
+    if go_:
+        if not (r.get("name") in occ):
+            d["status"] = s
+        act(lambda: save_named("equipment", i, d, ("production_batches.current_vessel",)), f"{d['name']} saved.", lambda _: st.session_state.update(eq_n=n + 1))
+    if i:
+        with st.container(horizontal=True):
+            if st.button("Duplicate", icon=":material/content_copy:", key=f"eqd_{i}"):
+                base, k = r["name"], 2
+                while (eq["name"] == f"{base} ({k})").any():
+                    k += 1
+                act(lambda: save_named("equipment", None, {**{x: r[x] for x in COLS["equipment"] if x in r and x not in {"created_date", "serial_number", "cleaning_due"}}, "name": f"{base} ({k})", "status": "Empty"}), f"{base} ({k}) created.")
+            u = r["name"] in occ
+            if confirm("Delete equipment", f"Delete {r['name']}?", f"eqx_{i}", "Delete", icon=":material/delete:", disabled=u, help="A batch is in this tank" if u else None):
+                def rm():
+                    with tx() as t:
+                        t.delete("equipment", i)
+                act(rm, f"{r['name']} deleted.")
+
+
+def brewery_fields(r, k):
+    c = st.columns(3)
+    types = list(dict.fromkeys([*BR_TYPES, *([r["type"]] if r.get("type") else [])]))
+    sts = ["Active", "Inactive", "Under Construction", "Maintenance"]
+    t = lambda col, lab, f, dv="": col.text_input(lab, r.get(f, "") or dv, key=f"{k}_{f}")  # noqa: E731
+    d = {"name": t(c[0], "Name", "name"), "type": c[1].selectbox("Type", types, index=types.index(r["type"]) if r.get("type") else 0, key=f"{k}_ty"), "status": c[2].selectbox("Status", sts, index=sts.index(r["status"]) if r.get("status") in sts else 0, key=f"{k}_st"),
+         "address": t(c[0], "Address", "address"), "city": t(c[1], "City", "city"), "country": t(c[2], "Country", "country", "Norway"), "postal_code": t(c[0], "Postal code", "postal_code"), "state": t(c[1], "State or region", "state"), "license_number": t(c[2], "License number", "license_number"),
+         "contact_person": t(c[0], "Contact", "contact_person"), "contact_phone": t(c[1], "Phone", "contact_phone"), "contact_email": t(c[2], "Email", "contact_email"),
+         "default_batch_size": c[0].number_input("Usual batch, L", min_value=0.0, value=num(r.get("default_batch_size"), 1000.0), step=50.0, key=f"{k}_bs"), "annual_capacity_hl": c[1].number_input("Yearly capacity, hL", min_value=0.0, value=num(r.get("annual_capacity_hl")), step=10.0, key=f"{k}_ac"),
+         "established_date": c[2].date_input("Established", as_date(r.get("established_date")), min_value=date(1800, 1, 1), key=f"{k}_ed"), "has_lab": int(st.checkbox("Has a quality lab", num(r.get("has_lab")) > 0, key=f"{k}_lb"))}
+    d["description"] = st.text_area("Description", r.get("description", ""), key=f"{k}_ds", height=70)
+    return d
+
+
+def breweries_sec():
+    br, eq = T("breweries"), T("equipment")
+    tk = tanks()
+    v = br.assign(n=lookup(br["id_brewery"], eq.groupby("brewery_id").size()), t=lookup(br["id_brewery"], tk.groupby("brewery_id")["capacity_liters"].sum()))
+    table(v, {"name": ("Brewery", "t"), "type": ("Type", "t"), "city": ("City", "t"), "default_batch_size": ("Usual batch, L", "n0"), "t": ("Tank capacity, L", "n0"), "n": ("Equipment", "n0"), "annual_capacity_hl": ("Yearly capacity, hL", "n0"), "status": ("Status", "t")}, empty="No breweries yet.")
+    record_editor("breweries", br, "brewery", brewery_fields, ("recipes.brewery_name",), lambda r: (eq["brewery_id"] == r["id_brewery"]).any(), "It still has equipment. Move or delete the equipment first")
+
+
+# ---------- Análises ----------
+def page_analytics():
+    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "purchase_orders", "purchase_order_items", "purchases", "ingredients", "stock_movements", "sales_orders", "sales_order_items", "composite_products", "composite_inventory", "recipes")
+    title("Analytics")
+    c = st.columns([3, 1], vertical_alignment="bottom")
+    with c[0]:
+        sec = sections("an_sec", ["Overview", "Production", "Sales", "Stock flow", "Report builder"])
+    d0, d1 = period(c[1], "an_p")
+    {"Overview": an_overview, "Production": an_production, "Sales": an_sales, "Stock flow": an_flow, "Report builder": an_builder}[sec](d0, d1)
+
+
+def real_orders(d0, d1):
+    o = between(T("sales_orders"), "order_date", d0, d1)
+    return o[~o["status"].str.lower().isin(["draft", "cancelled", "canceled"])]
+
+
+def brewed(d0, d1):
+    """Lotes brassados no período, pela data do brew."""
+    b = batches()
+    ev = T("production_events")
+    ev = ev[ev["event_type"].str.lower() == "brew"].drop_duplicates("batch_id", keep="last").set_index("batch_id")["event_date"]
+    b = b[b["brewed_volume_l"].fillna(0) > 0]
+    b = b.assign(brew=pd.to_datetime(pd.Series([ev.get(i) for i in b["id_batch"]], index=b.index, dtype=object)).fillna(b["planned_date"]), cost=lookup(b["id_batch"], T("production_consumptions").groupby("batch_id")["total_cost"].sum()))
+    return between(b, "brew", d0, d1)
+
+
+def an_overview(d0, d1):
+    o, p, b = real_orders(d0, d1), between(purchases_flat(), "date", d0, d1), brewed(d0, d1)
+    c = st.columns(4)
+    c[0].metric("Sales", money(o["total"].sum()), help="Confirmed and delivered orders")
+    c[1].metric("Purchases", money(p["spend"].sum()), help="Net of returns")
+    c[2].metric("Beer brewed", f"{fmt(b['brewed_volume_l'].sum() / 100, 1)} hL")
+    c[3].metric("Ingredient stock", money(ingredients()["value"].sum()), help="Value today")
+    h(f"Sales and purchases by month, {CUR}")
+    x = pd.concat([pd.DataFrame({"d": o["order_date"], "s": o["total"], "p": 0.0}), pd.DataFrame({"d": p["date"], "s": 0.0, "p": p["spend"]})])
+    month_bars(x[x["d"].notna()], "d", {"s": "Sales", "p": "Purchases"}, "an_ov", CUR, 340)
+    st.caption("Both series use the same scale.")
+
+
+def an_production(d0, d1):
+    b = brewed(d0, d1)
+    if b.empty:
+        st.info("No brew in this period.")
+        return
+    vol = b["brewed_volume_l"].sum()
+    done = b[b["status"].str.lower() == "completed"]
+    days = (done["finished_date"] - done["brew"].dt.normalize()).dt.days
+    c = st.columns(4)
+    c[0].metric("Batches", len(b))
+    c[1].metric("Brewed", f"{fmt(vol / 100, 1)} hL")
+    c[2].metric("Losses", f"{done['loss_l'].sum() / done['brewed_volume_l'].sum() * 100:.1f} %" if len(done) else "Unknown", help="Share of the volume brewed in finished batches")
+    c[3].metric("Brew to finish", f"{days.median():.0f} days" if days.notna().any() else "Unknown", help="Median of finished batches")
+    h("Liters brewed by month")
+    month_bars(b, "brew", {"brewed_volume_l": "Brewed"}, "an_pm", "L")
+    g = b.groupby("recipe_name").agg(n=("id_batch", "count"), l=("brewed_volume_l", "sum"), e=("efficiency", "mean"), c=("cost", "sum")).sort_values("l", ascending=False)
+    x, y = st.columns(2, gap="large")
+    with x:
+        h("Liters by beer")
+        hbar(g.head(12).index, g.head(12)["l"], "an_pr", "L")
+    with y:
+        h("By beer")
+        table(g.assign(cpl=g["c"] / g["l"]).reset_index(), {"recipe_name": ("Beer", "t"), "n": ("Batches", "n0"), "l": ("Liters", "n0"), "e": ("Efficiency, %", "n1"), "cpl": (f"Materials, {CUR} per L", "n2")})
+
+
+def an_sales(d0, d1):
+    o = real_orders(d0, d1)
+    if o.empty:
+        st.info("No confirmed or delivered order in this period.")
+        return
+    f = o[o["fulfilled_date"].notna() & o["delivery_date"].notna()]
+    late = (f["fulfilled_date"] - f["delivery_date"]).dt.days
+    c = st.columns(4)
+    c[0].metric("Sales", money(o["total"].sum()))
+    c[1].metric("Orders", len(o))
+    c[2].metric("Average order", money(o["total"].mean()))
+    c[3].metric("On time", f"{(late <= 0).mean() * 100:.0f} %" if len(f) else "Unknown", help=f"{len(f)} delivered orders. Worst delay {max(late.max(), 0)} days" if len(f) else None)
+    if o["currency"].nunique() > 1:
+        st.warning("These orders use different currencies, and the totals add them without converting.")
+    h(f"Sales by month, {CUR}")
+    month_bars(o, "order_date", {"total": "Sales"}, "an_sm", CUR)
+    a, b = st.columns(2, gap="large")
+    with a:
+        h(f"Customers, {CUR}")
+        g = o.groupby("customer_name")["total"].sum().nlargest(12)
+        hbar(g.index, g, "an_sc", CUR)
+    with b:
+        h(f"Products, {CUR}")
+        it = T("sales_order_items")
+        g = it[it["sales_order_id"].isin(o["id_sales_order"])].groupby("product_name")["line_total"].sum().nlargest(12)
+        hbar(g.index, g, "an_sp", CUR)
+
+
+def an_flow(d0, d1):
+    mv = between(T("stock_movements"), "movement_date", d0, d1)
+    if mv.empty:
+        st.info("No stock movement in this period.")
+        return
+    cost = {k: r for k, r in ing_index().items()}
+    mv = mv.assign(v=[num(q) * cost[norm(n)]["cost"] if norm(n) in cost else 0.0 for q, n in zip(mv["delta_qty"], mv["ingredient_name"])])
+    st.write("Valued at today's cost, so kilos, grams and units can be compared.")
+    x = mv.assign(i=mv["v"].clip(lower=0), o=-mv["v"].clip(upper=0))
+    h(f"In and out by month, {CUR}")
+    month_bars(x, "movement_date", {"i": "In", "o": "Out"}, "an_fm", CUR)
+    a, b = st.columns(2, gap="large")
+    with a:
+        h(f"Why it moved, {CUR}")
+        g = x.assign(a=x["v"].abs()).groupby("reason")["a"].sum().nlargest(10)
+        hbar(g.index, g, "an_fr", CUR)
+    with b:
+        h(f"Most used, {CUR}")
+        g = x[x["reason"].isin(["Brew", "Dry Hop", "Add Adjunct", "Kegging"])].groupby("ingredient_name")["o"].sum().nlargest(10)
+        hbar(g.index, g, "an_fu", CUR)
+
+
+def an_builder(d0, d1):
+    sets = {"Purchases": purchases_flat, "Batches": batches, "Materials used": lambda: T("production_consumptions"), "Kegging": lambda: T("production_keg_runs"), "Stock movements": lambda: T("stock_movements"), "Orders": lambda: T("sales_orders"),
+            "Order items": lambda: T("sales_order_items").merge(T("sales_orders")[["id_sales_order", "order_date", "customer_name", "status"]], left_on="sales_order_id", right_on="id_sales_order", how="left"), "Packaged stock": lambda: T("composite_inventory"), "Ingredients": ingredients}
+    c = st.columns(5)
+    ds = c[0].selectbox("Data", list(sets), key="rb_d")
+    df = sets[ds]()
+    if df.empty:
+        st.info("This table is empty.")
+        return
+    skip = {c_ for c_ in df.columns if c_ == "id" or c_.startswith("id_") or c_.endswith("_id") or c_ in {"meta", "m"}}
+    dates = [x for x in df.columns if pd.api.types.is_datetime64_any_dtype(df[x]) and df[x].notna().any()]
+    nums = [x for x in df.columns if pd.api.types.is_float_dtype(df[x]) and df[x].notna().any() and x not in skip]
+    cats = [x for x in df.columns if x not in dates and x not in nums and x not in skip and df[x].astype(str).ne("").any()]
+    nice = lambda s: s.replace("_", " ").capitalize()  # noqa: E731
+    x = pick_in(c[1], "Group by", [*dates, *cats], f"rb_x_{ds}", nice)
+    y = pick_in(c[2], "Measure", ["Count", *nums], f"rb_y_{ds}", nice)
+    ag = c[3].selectbox("As", ["sum", "mean", "min", "max"], format_func={"sum": "Total", "mean": "Average", "min": "Lowest", "max": "Highest"}.get, key="rb_a", disabled=y == "Count")
+    gr = c[4].selectbox("Dates by", ["Month", "Week", "Day"], key="rb_g", disabled=x not in dates)
+    v = between(df, x if x in dates else (dates[0] if dates and dates[0] != "created_date" else x), d0, d1) if x in dates or (dates and dates[0] != "created_date") else df
+    k = v[x].dt.to_period({"Month": "M", "Week": "W", "Day": "D"}[gr]) if x in dates else v[x].astype(str).replace("", "Not set")
+    g = v.groupby(k).size() if y == "Count" else v.groupby(k)[y].agg(ag)
+    if g.empty:
+        st.caption("No data in this period.")
+        return
+    lab = "Count" if y == "Count" else nice(y)
+    if x in dates:
+        g = g.sort_index()
+        fig = go.Figure(go.Bar(x=[str(p).split("/")[0] for p in g.index], y=g.values, marker_color=SERIES[0], hovertemplate="%{x}<br>%{y:,.2f}<extra></extra>"))
+        fig.update_xaxes(type="category")
+        fig.update_yaxes(title=lab)
+        chart(fig, "rb", 360)
+    else:
+        g = g.sort_values(ascending=False)
+        hbar(g.head(20).index, g.head(20), "rb", d=0 if y == "Count" else 1)
+        if len(g) > 20:
+            st.caption(f"Showing the top 20 of {len(g)}. The table has all of them.")
+    out = pd.DataFrame({nice(x): [str(p) for p in g.index], lab: g.values.astype(float)})
+    table(out, {nice(x): (nice(x), "t"), lab: (lab, "n2")})
+    csv_button(out, "report.csv", "rb_csv")
+
+
+# ---------- Backup ----------
+def page_backup():
+    title("Backup", "A copy of every table in one Excel file. The same file restores the app.")
     if not is_admin():
-        st.info("👀 View-only mode: you can browse and generate reports, but you can't create/edit/delete anything.")
+        st.info("Sign in as admin in the sidebar to export or restore data.", icon=":material/lock:")
+        return
+    h("Export")
+    if st.button("Prepare Excel backup", icon=":material/inventory_2:"):
+        with st.spinner("Building the file"):
+            st.session_state["bk"] = (export_xlsx(), f"brewery_backup_{now():%Y%m%d_%H%M}.xlsx")
+    if "bk" in st.session_state:
+        st.download_button("Download backup", st.session_state["bk"][0], st.session_state["bk"][1], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+    if locked("restore a backup"):
+        return
+    h("Restore")
+    st.write("Restoring replaces the tables that are in the file. A copy of the current data is saved below first, so you can go back.")
+    d = db()
+    with d.engine.connect() as c:
+        saved = [dict(r) for r in c.execute(text(f"SELECT {d.pk['admin_backups']} AS i, filename, uploaded_at, note FROM admin_backups ORDER BY 1 DESC")).mappings()]
+    up = st.file_uploader("Backup file", type=["xlsx"], key=f"bku_{st.session_state.get('bk_n', 0)}")
+    done = lambda x: st.session_state.update(bk_n=st.session_state.get("bk_n", 0) + 1)  # noqa: E731
+    say = lambda x: f"Restored {plural(sum(x.values()), 'row')} in {plural(len(x), 'table')}."  # noqa: E731
+    if up:
+        with st.container(horizontal=True):
+            if st.button("Keep this file in the app", icon=":material/save:"):
+                act(lambda: store_backup(up.getvalue(), up.name, ""), "Backup stored.", done)
+            if confirm("Restore this file", f"Replace the current data with {up.name}?", "bk_go", "Replace the data"):
+                act(lambda: restore_xlsx(up.getvalue(), up.name), say, done)
+    if saved:
+        by = {str(r["i"]): r for r in saved}
+        i = pick("Stored copies", by, "bk_sel", lambda x: f"{str(by[x]['uploaded_at'])[:16]}, {by[x]['filename']}")
+        if txt(by[i]["note"]):
+            st.caption(by[i]["note"])
 
-    # Data
-    batches_df = data.get('production_batches', pd.DataFrame())
-    events_df = data.get('production_events', pd.DataFrame())
-    cons_df = data.get('production_consumptions', pd.DataFrame())
-    keg_runs_df = data.get('production_keg_runs', pd.DataFrame())
-    composites_df = data.get('composite_products', pd.DataFrame())
-    composite_items_df = data.get('composite_product_items', pd.DataFrame())
-    equipment_df = data.get('equipment', pd.DataFrame())
-    recipes_df = data.get('recipes', pd.DataFrame())
-    recipe_items_df = data.get('recipe_items', pd.DataFrame())
-    breweries_df = data.get('breweries', pd.DataFrame())
-    ingredients_df = data.get('ingredients', pd.DataFrame())
-
-    # Column helpers
-    b_id_col = _col(batches_df, 'id_batch', 'batch_id', 'id')
-    b_recipe_id_col = _col(batches_df, 'recipe_id')
-    b_recipe_name_col = _col(batches_df, 'recipe_name')
-    b_planned_date_col = _col(batches_df, 'planned_date')
-    b_planned_vol_col = _col(batches_df, 'planned_volume_l')
-    b_stage_col = _col(batches_df, 'stage')
-    b_status_col = _col(batches_df, 'status')
-    b_vessel_col = _col(batches_df, 'current_vessel')
-    b_rem_col = _col(batches_df, 'volume_remaining_l')
-    b_loss_col = _col(batches_df, 'loss_l')
-    b_code_col = _col(batches_df, 'batch_code')
-
-    recipe_name_col = _col(recipes_df, 'name')
-    recipe_id_col = _col(recipes_df, 'id_recipe', 'recipe_id', 'id')
-    recipe_batch_col = _col(recipes_df, 'batch_size', 'batch_volume')
-
-    brewery_name_col = _col(breweries_df, 'name')
-    brewery_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-
-    eq_name_col = _col(equipment_df, 'name')
-    eq_type_col = _col(equipment_df, 'type')
-    eq_cap_col = _col(equipment_df, 'capacity_liters', 'capacity')
-
-    def _brewhouse_system_options():
-        """Return equipment names suitable as brewhouse / brewing system."""
-        if equipment_df is None or equipment_df.empty or not eq_name_col:
-            return []
-        df = equipment_df.copy()
-        if eq_type_col and eq_type_col in df.columns:
-            t = df[eq_type_col].astype(str).str.lower()
-            mask = (
-                t.str.contains('brewhouse', na=False)
-                | t.str.contains('brew', na=False)
-                | t.str.contains('system', na=False)
-                | t.str.contains('pilot', na=False)
-            )
-            cand = df[mask]
-            if cand.empty:
-                cand = df
-        else:
-            cand = df
-        return sorted(pd.unique(cand[eq_name_col].astype(str)))
+        def content():
+            with d.engine.connect() as c:
+                return bytes(c.execute(text(f"SELECT content FROM admin_backups WHERE {d.pk['admin_backups']} = :i"), {"i": int(i)}).scalar())
+        with st.container(horizontal=True):
+            if confirm("Restore this copy", f"Replace the current data with {by[i]['filename']}?", "bk_go2", "Replace the data"):
+                act(lambda: restore_xlsx(content(), by[i]["filename"]), say)
+            if st.button("Get file", key=f"bk_get_{i}", icon=":material/download:"):
+                st.session_state["bk_f"] = (i, content(), by[i]["filename"])
+            if st.session_state.get("bk_f", (None,))[0] == i:
+                st.download_button("Download copy", st.session_state["bk_f"][1], st.session_state["bk_f"][2])
+            if confirm("Delete copy", f"Delete {by[i]['filename']}? This can't be undone.", "bk_x", "Delete", icon=":material/delete:"):
+                def rm():
+                    with tx() as t:
+                        t.delete("admin_backups", i)
+                act(rm, "Copy deleted.")
 
 
-    # Helpers
-    def _is_active_batch_status(s: str | None) -> bool:
-        s = (s or '').strip().lower()
-        return s not in {'completed', 'cancelled', 'canceled'}
-
-    def _vessel_is_free(vessel_name: str, current_batch_id: int) -> bool:
-        """Check if vessel is free (not occupied by another active batch).
-        
-        A vessel is considered occupied if:
-        - It has an active batch assigned (status not Completed/Cancelled)
-        - The batch is different from the current one being checked
-        """
-        if not vessel_name or batches_df is None or batches_df.empty or not b_id_col or not b_vessel_col:
-            return True
-        
-        vessel_name = str(vessel_name).strip()
-        if not vessel_name:
-            return True
-        
-        for _, r in batches_df.iterrows():
-            # Skip the current batch we're checking
-            if int(r.get(b_id_col)) == int(current_batch_id):
-                continue
-            
-            # Check if this batch has this vessel assigned
-            batch_vessel = str(r.get(b_vessel_col) or '').strip()
-            if batch_vessel != vessel_name:
-                continue
-            
-            # Check if batch is active (not completed/cancelled)
-            batch_status = str(r.get(b_status_col) or '').strip().lower()
-            if batch_status not in {'completed', 'cancelled', 'canceled'}:
-                # Found another active batch using this vessel
-                return False
-        
-        return True
-
-    def _vessel_capacity_ok(vessel_name: str, volume_l: float) -> bool:
-        if not vessel_name or equipment_df is None or equipment_df.empty or not (eq_name_col and eq_cap_col):
-            return True
-        m = equipment_df[equipment_df[eq_name_col].astype(str) == str(vessel_name)]
-        if m.empty:
-            return True
+# =====================================================================
+# Início
+# =====================================================================
+def guard(fn):
+    """Um erro numa página mostra uma mensagem útil, sem derrubar o app."""
+    def run():
         try:
-            cap_raw = m.iloc[0][eq_cap_col]
-        except Exception:
-            cap_raw = 0
-        cap_l = _capacity_to_l(cap_raw, volume_l=volume_l)
-        # If capacity is missing/zero, don't block the action.
-        return (cap_l <= 0) or (float(volume_l) <= cap_l + 1e-9)
-
-    def _recipe_scale_factor(recipe_id: str | None, batch_volume_l: float) -> float:
-        """Return scaling factor for recipe items based on batch volume.
-
-        Treat missing/NaN/invalid recipe batch size as 1.0 to avoid propagating NaNs.
-        """
-        if not recipe_id or recipes_df is None or recipes_df.empty or not recipe_batch_col or not recipe_id_col:
-            return 1.0
-        m = recipes_df[recipes_df[recipe_id_col].astype(str) == str(recipe_id)]
-        if m.empty:
-            return 1.0
-
-        try:
-            base_raw = m.iloc[0].get(recipe_batch_col)
-        except Exception:
-            base_raw = None
-
-        try:
-            base_num = float(pd.to_numeric(base_raw, errors='coerce'))
-        except Exception:
-            base_num = float('nan')
-
-        if pd.isna(base_num) or base_num <= 0:
-            return 1.0
-
-        try:
-            vol_num = float(pd.to_numeric(batch_volume_l, errors='coerce'))
-        except Exception:
-            vol_num = float('nan')
-        if pd.isna(vol_num) or vol_num <= 0:
-            return 1.0
-
-        return vol_num / base_num
-
-    # Layout
-    tab_orders, tab_reports = st.tabs(["Orders & Actions", "Reports"])
-
-    with tab_orders:
-        left, right = st.columns([1, 2], gap='large')
-
-        with left:
-            st.subheader("Production Orders")
-
+            fn()
+        except Exception as e:
+            ref = uuid.uuid4().hex[:6]
+            log.exception("page error %s", ref)
+            st.error(f"This page could not be shown (reference {ref}). The data is safe. Reload it; if it happens again, send this reference.", icon=":material/error:")
+            if st.button("Reload data", key="err_reload"):
+                db().bump(SCHEMA)
+                st.rerun()
             if is_admin():
-                with st.expander("➕ Create production order", expanded=True):
-                    with st.form('create_production_order', clear_on_submit=True):
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            recipe_options = recipes_df[recipe_name_col].astype(str).tolist() if recipes_df is not None and not recipes_df.empty and recipe_name_col else []
-                            recipe_name = st.selectbox('Beer / Recipe', recipe_options, index=0 if recipe_options else None)
-                            planned_date = st.date_input('Planned brew date', date.today())
-                            planned_volume = st.number_input('Planned volume (L)', min_value=0.0, value=100.0, step=10.0)
-                        with c2:
-                            brewery_options = breweries_df[brewery_name_col].astype(str).tolist() if breweries_df is not None and not breweries_df.empty and brewery_name_col else []
-                            brewery_name = st.selectbox('Brewery / location', brewery_options, index=0 if brewery_options else None)
-                            brewhouse_opts = _brewhouse_system_options()
-                            brewhouse_choice = st.selectbox(
-                                'Brewhouse / system',
-                                [''] + brewhouse_opts + (['(Custom...)'] if brewhouse_opts else ['(Custom...)']),
-                                index=0,
-                            )
-                            if brewhouse_choice == '(Custom...)':
-                                brewhouse = st.text_input('Custom brewhouse / system', placeholder='e.g., Pilot system')
-                            else:
-                                brewhouse = brewhouse_choice
-                            st.caption("Batch code: you can type one manually, or leave it blank to auto-assign (uses the Batch ID).")
-                            batch_code = st.text_input("Batch code (optional)", value="", placeholder="Leave blank to auto-assign", key="prod_create_batch_code")
-                        notes = st.text_area('Notes')
-                        submit = st.form_submit_button('Create order', type='primary', use_container_width=True)
+                with st.expander("Technical details"):
+                    st.exception(e)
+    run.__name__ = fn.__name__
+    return run
 
-                    if submit:
-                        require_admin_action()
 
-                        # Validate manual batch code (when provided)
-                        bc_in = (batch_code or '').strip()
-                        if bc_in:
-                            try:
-                                if batches_df is not None and not batches_df.empty and (b_code_col or 'batch_code') in batches_df.columns and b_id_col:
-                                    if (batches_df[(b_code_col or 'batch_code')].astype(str) == bc_in).any():
-                                        st.error("Batch code already exists. Please choose a unique code.")
-                                        # st.stop()  # disabled
-                            except Exception:
-                                pass
+PAGES = {
+    "dashboard": st.Page(guard(page_dashboard), title="Cellar", icon=":material/propane_tank:", url_path="cellar", default=True),
+    "production": st.Page(guard(page_production), title="Production", icon=":material/manufacturing:", url_path="production"),
+    "recipes": st.Page(guard(page_recipes), title="Recipes", icon=":material/menu_book:", url_path="recipes"),
+    "calendar": st.Page(guard(page_calendar), title="Calendar", icon=":material/calendar_month:", url_path="calendar"),
+    "ingredients": st.Page(guard(page_ingredients), title="Ingredients", icon=":material/grass:", url_path="ingredients"),
+    "purchases": st.Page(guard(page_purchases), title="Purchases", icon=":material/shopping_cart:", url_path="purchases"),
+    "products": st.Page(guard(page_products), title="Products", icon=":material/package_2:", url_path="products"),
+    "orders": st.Page(guard(page_orders), title="Orders", icon=":material/local_shipping:", url_path="orders"),
+    "analytics": st.Page(guard(page_analytics), title="Analytics", icon=":material/monitoring:", url_path="analytics"),
+    "equipment": st.Page(guard(page_equipment), title="Equipment", icon=":material/build:", url_path="equipment"),
+    "backup": st.Page(guard(page_backup), title="Backup", icon=":material/backup:", url_path="backup"),
+}
 
-                        rid = None
-                        if recipe_name and recipes_df is not None and not recipes_df.empty and recipe_name_col and recipe_id_col:
-                            m = recipes_df[recipes_df[recipe_name_col].astype(str) == str(recipe_name)]
-                            if not m.empty:
-                                rid = str(m.iloc[0][recipe_id_col])
-                        bid = None
-                        if brewery_name and breweries_df is not None and not breweries_df.empty and brewery_name_col and brewery_id_col:
-                            m = breweries_df[breweries_df[brewery_name_col].astype(str) == str(brewery_name)]
-                            if not m.empty:
-                                bid = str(m.iloc[0][brewery_id_col])
 
-                        batch_id = insert_data('production_batches', {
-                            'batch_code': batch_code,
-                            'recipe_id': rid,
-                            'recipe_name': recipe_name,
-                            'brewery_id': bid or brewery_name,
-                            'planned_date': planned_date,
-                            'planned_volume_l': float(planned_volume),
-                            'brewhouse': brewhouse,
-                            'status': 'Planned',
-                            'stage': 'Production Order',
-                            'current_vessel': '',
-                            'volume_remaining_l': float(planned_volume),
-                            'loss_l': 0,
-                            'notes': notes,
-                            'created_by': st.session_state.get('auth_user', 'admin'),
-                        })
-
-                        # Auto-assign batch code only when user left it blank
-                        if not str(batch_code or '').strip():
-                            try:
-                                _id_col = b_id_col if 'b_id_col' in locals() and b_id_col else 'id'
-                                update_data('production_batches', {'batch_code': str(batch_id)}, f"{_id_col} = :id", {'id': batch_id})
-                            except Exception:
-                                pass
-
-                        # Mark calendar
-                        try:
-                            insert_data('calendar_events', {
-                                'title': f"Production: {recipe_name}",
-                                'event_type': 'Production',
-                                'start_date': planned_date,
-                                'end_date': planned_date,
-                                'equipment': brewhouse,
-                                'batch_id': str(batch_id),
-                                'notes': notes,
-                                'created_by': st.session_state.get('auth_user', 'admin'),
-                            })
-                        except Exception:
-                            pass
-
-                        st.success('✅ Production order created.')
-                        st.rerun()
-
-            st.markdown('---')
-            if batches_df is None or batches_df.empty:
-                st.info('No production orders yet.')
-                selected_batch = None
+def login_form(key):
+    with st.form(key, border=False):
+        u = st.text_input("Username")
+        p = st.text_input("Password", type="password")
+        if st.form_submit_button("Sign in", type="primary"):
+            e = try_login(u, p)
+            if e:
+                st.error(e)
             else:
-                # Sort by planned date desc when available
-                view = batches_df.copy()
-                if b_planned_date_col:
-                    try:
-                        view[b_planned_date_col] = pd.to_datetime(view[b_planned_date_col], errors='coerce')
-                        view = view.sort_values(b_planned_date_col, ascending=False)
-                    except Exception:
-                        pass
+                st.rerun()
 
-                def _label(r):
-                    bid = r.get(b_id_col)
-                    pdx = r.get(b_planned_date_col)
-                    pdx_s = str(pdx)[:10] if pdx is not None else ''
-                    code = (r.get(b_code_col) if b_code_col else r.get("batch_code"))
-                    code_s = str(code) if code is not None else ""
-                    code_s = code_s.strip()
-                    code_part = f" ({code_s})" if code_s else ""
-                    return f"#{bid}{code_part} — {pdx_s} — {r.get('recipe_name','')} — {r.get(b_stage_col,'')}"
 
-                records = view.to_dict('records')
-                # Show only active (not completed/cancelled) orders here.
-                active_records = records
-                try:
-                    if b_status_col and b_status_col in view.columns:
-                        active_records = [r for r in records if _is_active_batch_status(str(r.get(b_status_col) or ''))]
-                except Exception:
-                    active_records = records
+def session_box():
+    s = st.session_state
+    if s.get("logged_in"):
+        st.caption(f"Signed in as {s.get('auth_name')}")
+        if is_admin() and not flag("READ_ONLY"):
+            # chave própria: o valor sobrevive a qualquer troca de página
+            ro = st.toggle("Read-only mode", s.get("visualization_mode", False), key="ro_toggle", help="Hides every button that changes data")
+            if ro != s.get("visualization_mode"):
+                s["visualization_mode"] = ro
+                st.rerun()
+        if st.button("Sign out", icon=":material/logout:"):
+            for k in list(s.keys()):
+                del s[k]
+            st.rerun()
+    elif auth_users():
+        with st.popover("Sign in", icon=":material/login:", width="stretch"):
+            login_form("login")
+        st.caption("You are viewing as a guest.")
+    else:
+        st.caption("Read-only: no admin is configured. Set ADMIN_USER and ADMIN_PASSWORD_HASH.")
 
-                if not active_records:
-                    st.info('No active production orders. Finished/cancelled orders are available in the "Reports" tab.')
-                    selected_batch = None
-                else:
-                    selected_batch = st.selectbox('Select order', active_records, format_func=_label)
 
-        with right:
-            st.subheader("Order details")
-
-            if not selected_batch:
-                st.info("Select a production order to see details and add actions.")
+def main():
+    apply_theme()
+    s = st.session_state
+    # destinos pedidos por uma ação do ciclo anterior (antes de os widgets existirem)
+    if "_goto_batch" in s:
+        s.update(prod_sec="Batches", batch_sel=s.pop("_goto_batch"))
+    if "_goto_new" in s:
+        s.update(prod_sec="New batch", nb_recipe=s.pop("_goto_new"))
+    for a, b in (("_goto_rec", "rec_sec"), ("_rec_sel", "rec_sel"), ("_goto_ord", "ord_sec"), ("_po_sup", "po_sup")):
+        if a in s:
+            s[b] = s.pop(a)
+    for m, i in s.pop("_flash", []):
+        st.toast(m, icon=i, duration="long")
+    logo = logo_path()
+    if flag("REQUIRE_LOGIN") and not s.get("logged_in"):
+        st.navigation([st.Page(lambda: None, title="Sign in")], position="hidden")
+        _, c, _ = st.columns([1, 1.2, 1])
+        with c:
+            if logo:
+                st.image(logo, width=120)
+            title("Schous Brewery Manager")
+            if auth_users():
+                login_form("gate")
             else:
-                batch_id = int(selected_batch.get(b_id_col))
-                planned_vol = float(selected_batch.get(b_planned_vol_col) or 0)
-                remaining_vol = float(selected_batch.get(b_rem_col) or planned_vol or 0)
-                stage = str(selected_batch.get(b_stage_col) or '')
-                status = str(selected_batch.get(b_status_col) or '')
-                current_vessel = str(selected_batch.get(b_vessel_col) or '')
-
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric('Planned (L)', f"{planned_vol:g}")
-                c2.metric('Remaining (L)', f"{remaining_vol:g}")
-                c3.metric('Stage', stage or '-')
-                c4.metric('Vessel', current_vessel or '-')
-
-                st.markdown('---')
-                # Tabs: View vs Actions
-                if is_admin():
-                    view_tab, actions_tab = st.tabs(["View", "Actions"])
-                else:
-                    view_tab, = st.tabs(["View"])
-                    actions_tab = None
-
-                with view_tab:
-                    # ---- BATCH CODE (editable) ----
-                    try:
-                        _bcode_val = str(selected_batch.get(b_code_col) if b_code_col else selected_batch.get('batch_code') or '')
-                    except Exception:
-                        _bcode_val = ''
-                    st.markdown("#### Batch code")
-                    if _bcode_val.strip():
-                        st.write(f"**Current:** `{_bcode_val.strip()}`")
-                    else:
-                        st.write("**Current:** (blank)")
-
-                    if is_admin():
-                        with st.form(f"edit_batch_code_{batch_id}", clear_on_submit=False):
-                            new_code = st.text_input(
-                                "Edit batch code",
-                                value=_bcode_val.strip(),
-                                max_chars=50,
-                                help="Tip: use a unique, human-friendly code (e.g. 2026-01-PILS).",
-                            )
-                            save_code = st.form_submit_button("Save batch code", type="primary", use_container_width=True)
-
-                        if save_code:
-                            require_admin_action()
-                            nc = (new_code or '').strip()
-                            if not nc:
-                                st.error("Batch code can't be empty.")
-                                # st.stop()  # disabled
-                            # Uniqueness check
-                            try:
-                                if batches_df is not None and not batches_df.empty and b_id_col and b_code_col:
-                                    _dups = batches_df[
-                                        (batches_df[b_id_col].astype(int) != int(batch_id))
-                                        & (batches_df[b_code_col].astype(str) == nc)
-                                    ]
-                                    if not _dups.empty:
-                                        st.error("This batch code is already used by another batch. Choose a unique code.")
-                                        # st.stop()  # disabled
-                            except Exception:
-                                pass
-
-                            update_data(
-                                'production_batches',
-                                {(b_code_col or 'batch_code'): nc},
-                                f"{b_id_col} = :id",
-                                {'id': batch_id},
-                            )
-                            st.success("✅ Batch code updated.")
-                            st.rerun()
-
-                    st.markdown('---')
-                    st.subheader("Timeline")
-                    if events_df is None or events_df.empty:
-                        st.caption("No events yet.")
-                    else:
-                        e_bid = _col(events_df, 'batch_id')
-                        e_date = _col(events_df, 'event_date')
-                        if e_bid:
-                            ev = events_df[events_df[e_bid] == batch_id].copy()
-                            if not ev.empty:
-                                if e_date:
-                                    try:
-                                        ev[e_date] = pd.to_datetime(ev[e_date], errors='coerce')
-                                        ev = ev.sort_values(e_date)
-                                    except Exception:
-                                        pass
-                                st.dataframe(ev[[c for c in ev.columns if c not in ('created_date',)]], use_container_width=True)
-                            else:
-                                st.caption("No events for this batch.")
-
-                    # Fermentation readings (multiple readings over time)
-                    st.markdown("### Fermentation readings")
-                    def _safe_json_load(_s):
-                        try:
-                            if _s is None:
-                                return {}
-                            if isinstance(_s, dict):
-                                return _s
-                            _ss = str(_s)
-                            if not _ss or _ss.strip().lower() in {"nan", "none"}:
-                                return {}
-                            return json.loads(_ss)
-                        except Exception:
-                            return {}
-
-                    try:
-                        _etype = _col(events_df, 'event_type', 'type')
-                        _emeta = _col(events_df, 'meta')
-                        if events_df is None or events_df.empty or not e_bid or not _etype:
-                            rview = pd.DataFrame()
-                        else:
-                            rview = events_df[events_df[e_bid] == batch_id].copy()
-                            rview = rview[rview[_etype].astype(str).str.lower() == 'reading']
-                            if not rview.empty and e_date:
-                                rview[e_date] = pd.to_datetime(rview[e_date], errors='coerce')
-                                rview = rview.sort_values(e_date)
-                            if not rview.empty and _emeta and _emeta in rview.columns:
-                                metas = rview[_emeta].apply(_safe_json_load)
-                                rview['Gravity (°P)'] = metas.apply(lambda d: d.get('gravity_plato') if isinstance(d, dict) else None)
-                                rview['Temp (°C)'] = metas.apply(lambda d: d.get('temp_c') if isinstance(d, dict) else None)
-                                rview['pH'] = metas.apply(lambda d: d.get('ph') if isinstance(d, dict) else None)
-                                rview['Pressure (bar)'] = metas.apply(lambda d: d.get('pressure_bar') if isinstance(d, dict) else None)
-                            elif not rview.empty:
-                                for _c in ('Gravity (°P)', 'Temp (°C)', 'pH', 'Pressure (bar)'):
-                                    if _c not in rview.columns:
-                                        rview[_c] = None
-                    except Exception:
-                        rview = pd.DataFrame()
-
-                    if rview is None or rview.empty:
-                        st.caption("No fermentation readings yet.")
-                    else:
-                        # Chart: gravity + temperature over time (two series)
-                        try:
-                            if e_date and e_date in rview.columns:
-                                chart_df = rview[[e_date, 'Gravity (°P)', 'Temp (°C)']].copy()
-                                chart_df = chart_df.rename(columns={e_date: 'Date'}).set_index('Date')
-                                for _c in list(chart_df.columns):
-                                    chart_df[_c] = pd.to_numeric(chart_df[_c], errors='coerce')
-                                st.line_chart(chart_df)
-
-                                # Optional: pressure chart
-                                try:
-                                    if 'Pressure (bar)' in rview.columns:
-                                        p_df = rview[[e_date, 'Pressure (bar)']].copy()
-                                        p_df = p_df.rename(columns={e_date: 'Date'}).set_index('Date')
-                                        p_df['Pressure (bar)'] = pd.to_numeric(p_df['Pressure (bar)'], errors='coerce')
-                                        if p_df['Pressure (bar)'].notna().any():
-                                            st.line_chart(p_df)
-                                except Exception:
-                                    pass
-
-                        except Exception:
-                            pass
-
-                        cols_show = []
-                        if e_date and e_date in rview.columns:
-                            cols_show.append(e_date)
-                        for _c in ('Gravity (°P)', 'Temp (°C)', 'pH', 'Pressure (bar)'):
-                            if _c in rview.columns:
-                                cols_show.append(_c)
-                        st.dataframe(rview[cols_show], use_container_width=True)
-
-                    st.markdown('---')
-                    st.subheader("Material consumption")
-                    if cons_df is None or cons_df.empty:
-                        st.caption("No consumption records yet.")
-                    else:
-                        c_bid = _col(cons_df, 'batch_id')
-                        if c_bid:
-                            cview = cons_df[cons_df[c_bid] == batch_id].copy()
-                            if not cview.empty:
-                                st.dataframe(cview[[c for c in cview.columns if c not in ('created_date',)]], use_container_width=True)
-                            else:
-                                st.caption("No consumption records for this batch.")
-
-                    st.markdown('---')
-                    st.subheader("Kegging runs")
-                    if keg_runs_df is None or keg_runs_df.empty:
-                        st.caption("No kegging runs yet.")
-                    else:
-                        k_bid = _col(keg_runs_df, 'batch_id')
-                        if k_bid:
-                            kview = keg_runs_df[keg_runs_df[k_bid] == batch_id].copy()
-                            if not kview.empty:
-                                st.dataframe(kview[[c for c in kview.columns if c not in ('created_date',)]], use_container_width=True)
-                            else:
-                                st.caption("No kegging runs for this batch.")
-
-                    st.markdown('---')
-                    st.subheader("Reports")
-                    # Production Report is available only after Brew is recorded for this batch
-                    brew_done = False
-                    brew_dt = None
-
-                    # Detect via batch fields
-                    try:
-                        if float(selected_batch.get('brewed_volume_l') or 0) > 0 or float(selected_batch.get('og') or 0) > 0 or float(selected_batch.get('efficiency') or 0) > 0:
-                            brew_done = True
-                    except Exception:
-                        pass
-
-                    # Detect via events table
-                    try:
-                        if not brew_done and events_df is not None and not events_df.empty:
-                            _e_bid = _col(events_df, 'batch_id')
-                            _e_type = _col(events_df, 'event_type', 'type')
-                            _e_date = _col(events_df, 'event_date')
-                            if _e_bid and _e_type:
-                                _ev2 = events_df[events_df[_e_bid] == batch_id].copy()
-                                if not _ev2.empty:
-                                    _brew_rows = _ev2[_ev2[_e_type].astype(str).str.lower() == 'brew']
-                                    if not _brew_rows.empty:
-                                        brew_done = True
-                                        if _e_date and _e_date in _brew_rows.columns:
-                                            try:
-                                                brew_dt = pd.to_datetime(_brew_rows.iloc[-1][_e_date], errors='coerce')
-                                            except Exception:
-                                                brew_dt = None
-                    except Exception:
-                        pass
-
-                    if not brew_done:
-                        st.info("Production Report becomes available after you record the **Brew** action.")
-                    else:
-                        if brew_dt is not None and not pd.isna(brew_dt):
-                            st.caption(f"Brew recorded on {str(brew_dt)[:10]}.")
-                        _pdf_state_key = f"prod_pdf_bytes_{batch_id}"
-                        if st.button('Generate Production Report (PDF)', key=f'gen_prod_pdf_{batch_id}', use_container_width=True):
-                            st.session_state[_pdf_state_key] = generate_production_report_pdf_bytes(batch_id)
-                        if _pdf_state_key in st.session_state:
-                            st.download_button(
-                                '⬇️ Download Production Report',
-                                data=st.session_state[_pdf_state_key],
-                                file_name=f'production_report_batch_{batch_id}.pdf',
-                                mime='application/pdf',
-                                use_container_width=True,
-                                key=f'dl_prod_pdf_{batch_id}',
-                            )
-
-                if actions_tab is not None:
-                    with actions_tab:
-                        st.subheader("Actions")
-                        
-                        # Detect whether Brew already exists for this batch (used by Undo Brew + disabling Brew)
-                        brew_event_exists = False
-                        brew_event_id = None
-                        brew_event_date = None
-                        try:
-                            if events_df is not None and not events_df.empty:
-                                _e_bid = _col(events_df, 'batch_id')
-                                _e_type = _col(events_df, 'event_type', 'type')
-                                _e_id = _col(events_df, 'id_prod_event', 'id_event', 'id')
-                                _e_date = _col(events_df, 'event_date')
-                                if _e_bid and _e_type:
-                                    _ev0 = events_df[events_df[_e_bid] == batch_id].copy()
-                                    if not _ev0.empty:
-                                        _brew0 = _ev0[_ev0[_e_type].astype(str).str.lower() == 'brew']
-                                        if not _brew0.empty:
-                                            brew_event_exists = True
-                                            if _e_id and _e_id in _brew0.columns:
-                                                try:
-                                                    brew_event_id = int(_brew0.iloc[-1][_e_id])
-                                                except Exception:
-                                                    brew_event_id = None
-                                            if _e_date and _e_date in _brew0.columns:
-                                                try:
-                                                    brew_event_date = pd.to_datetime(_brew0.iloc[-1][_e_date], errors='coerce')
-                                                except Exception:
-                                                    brew_event_date = None
-                        except Exception:
-                            pass
-
-                        # ---- CANCEL ORDER ----
-                        st.markdown("### 🛑 Cancel Order")
-                        _status_low = (str(status or '').strip().lower())
-                        if _status_low in {'cancelled', 'canceled'}:
-                            # Show reason if available
-                            try:
-                                cr = str(selected_batch.get('cancelled_reason') or '').strip()
-                            except Exception:
-                                cr = ''
-                            if cr:
-                                st.info(f"This order is already cancelled. Reason: {cr}")
-                            else:
-                                st.info("This order is already cancelled.")
-                        elif _status_low in {'completed', 'done', 'finished'}:
-                            st.info("Completed orders can't be cancelled.")
-                        else:
-                            # Only allow cancelling if no production events exist yet (safe: no inventory to revert)
-                            try:
-                                _e_bid2 = _col(events_df, 'batch_id')
-                                _has_events = False
-                                if events_df is not None and not events_df.empty and _e_bid2:
-                                    _has_events = not events_df[events_df[_e_bid2] == batch_id].empty
-                            except Exception:
-                                _has_events = False
-
-                            if _has_events:
-                                st.warning(
-                                    "Cancel Order is disabled because this batch already has actions recorded. "
-                                    "(Cancelling after actions would require inventory/process reversal.)"
-                                )
-                            else:
-                                with st.form(f"cancel_order_form_{batch_id}", clear_on_submit=True):
-                                    reason = st.text_area(
-                                        "Reason (max 200 characters)*",
-                                        max_chars=200,
-                                        height=80,
-                                        placeholder="Why are you cancelling this production order?",
-                                    )
-                                    submit_cancel = st.form_submit_button(
-                                        "🛑 Cancel order",
-                                        type="primary",
-                                        use_container_width=True,
-                                    )
-
-                                if submit_cancel:
-                                    require_admin_action()
-                                    r = (reason or '').strip()
-                                    if not r:
-                                        st.error("Cancellation reason is required (max 200 characters).")
-                                        # st.stop()  # disabled
-                                    if len(r) > 200:
-                                        st.error("Cancellation reason must be at most 200 characters.")
-                                        # st.stop()  # disabled
-
-                                    now_ts = datetime.now()
-
-                                    # Update batch
-                                    # Keep notes, but append cancellation note for quick visibility
-                                    try:
-                                        existing_notes = str(selected_batch.get('notes') or '').strip()
-                                    except Exception:
-                                        existing_notes = ''
-                                    cancel_line = f"Cancelled on {now_ts.date().isoformat()}: {r}"
-                                    merged_notes = (existing_notes + "\n" + cancel_line).strip() if existing_notes else cancel_line
-
-                                    update_data(
-                                        'production_batches',
-                                        {
-                                            'status': 'Cancelled',
-                                            'stage': 'Cancelled',
-                                            'current_vessel': '',
-                                            'cancelled_reason': r,
-                                            'cancelled_by': st.session_state.get('auth_user', 'admin'),
-                                            'cancelled_at': now_ts,
-                                            'notes': merged_notes,
-                                        },
-                                        f"{b_id_col} = :id",
-                                        {'id': batch_id},
-                                    )
-
-                                    # Log as production event
-                                    try:
-                                        insert_data('production_events', {
-                                            'batch_id': int(batch_id),
-                                            'event_type': 'Cancel Order',
-                                            'event_date': now_ts,
-                                            'from_vessel': str(current_vessel or ''),
-                                            'to_vessel': '',
-                                            'notes': r,
-                                            'created_by': st.session_state.get('auth_user', 'admin'),
-                                            'meta': json.dumps({'action': 'Cancel Order', 'reason': r}, ensure_ascii=False),
-                                        })
-                                    except Exception:
-                                        pass
-
-                                    st.success("✅ Production order cancelled.")
-                                    st.rerun()
-
-                        st.markdown("---")
-
-                        # ---- UNDO BREW ----
-                        if brew_event_exists and brew_event_id is not None:
-                            st.markdown("### 🔁 Undo Brew")
-                            try:
-                                _ev2 = events_df.copy() if events_df is not None else pd.DataFrame()
-                                _bid = _col(_ev2, 'batch_id')
-                                _typ = _col(_ev2, 'event_type')
-                                _eid = _col(_ev2, 'id_prod_event', 'prod_event_id', 'id')
-                                if _bid and _typ and not _ev2.empty:
-                                    _sub = _ev2[_ev2[_bid] == batch_id]
-                                    _other = _sub[_sub[_typ].astype(str).str.lower() != 'brew']
-                                else:
-                                    _other = pd.DataFrame()
-                            except Exception:
-                                _other = pd.DataFrame()
-
-                            if _other is not None and not _other.empty:
-                                other_types = sorted(_other[_col(_other, 'event_type')].astype(str).unique().tolist()) if _col(_other, 'event_type') else []
-                                st.info("Undo Brew is disabled because this batch already has other actions recorded: " + ", ".join(other_types))
-                            else:
-                                _confirm_key = f"undo_brew_confirm_{batch_id}"
-                                if not st.session_state.get(_confirm_key, False):
-                                    if st.button("↩️ Undo Brew", key=f"undo_brew_btn_{batch_id}", use_container_width=True, type="secondary"):
-                                        st.session_state[_confirm_key] = True
-                                        st.rerun()
-                                else:
-                                    st.warning("This will delete the **Brew** event, remove its logged consumptions, and return all consumed ingredients back to inventory.")
-                                    c_undo1, c_undo2 = st.columns(2)
-                                    with c_undo1:
-                                        if st.button("✅ Yes, undo Brew", key=f"undo_brew_yes_{batch_id}", use_container_width=True, type="primary"):
-                                            require_admin_action()
-                                            data_u = get_all_data()
-                                            cons_u = data_u.get('production_consumptions', pd.DataFrame())
-                                            c_bid = _col(cons_u, 'batch_id')
-                                            c_eid = _col(cons_u, 'prod_event_id')
-                                            c_ing = _col(cons_u, 'ingredient_name')
-                                            c_qty = _col(cons_u, 'quantity')
-                                            # Return stock
-                                            if cons_u is not None and not cons_u.empty and c_eid and c_ing and c_qty:
-                                                try:
-                                                    sub = cons_u.copy()
-                                                    # Robust numeric filtering (handles DBs where ids are loaded as strings/objects)
-                                                    if c_bid and c_bid in sub.columns:
-                                                        sub = sub[pd.to_numeric(sub[c_bid], errors='coerce') == float(batch_id)]
-                                                    if c_eid and c_eid in sub.columns:
-                                                        sub = sub[pd.to_numeric(sub[c_eid], errors='coerce') == float(brew_event_id)]
-                                                except Exception:
-                                                    sub = cons_u.copy()
-                                                if sub is None or sub.empty:
-                                                    # Fallback: some DB backends may not return the Brew event id during insert,
-                                                    # leaving prod_event_id NULL in the consumption lines. In that case, recover by batch + meta.
-                                                    try:
-                                                        sub_f = cons_u.copy()
-                                                        if c_bid and c_bid in sub_f.columns:
-                                                            sub_f = sub_f[pd.to_numeric(sub_f[c_bid], errors='coerce') == float(batch_id)]
-                                                        # Prefer NULL prod_event_id (or matching id if present)
-                                                        if c_eid and c_eid in sub_f.columns:
-                                                            ce = pd.to_numeric(sub_f[c_eid], errors='coerce')
-                                                            sub_f = sub_f[ce.isna() | (ce == float(brew_event_id))]
-                                                        mcol = _col(sub_f, 'meta')
-                                                        if mcol and mcol in sub_f.columns:
-                                                            sub_f = sub_f[sub_f[mcol].astype(str).str.contains('"event"\s*:\s*"Brew"', na=False)]
-                                                        if sub_f is not None and not sub_f.empty:
-                                                            sub = sub_f
-                                                    except Exception:
-                                                        pass
-
-                                                if sub is None or sub.empty:
-                                                    st.error("I couldn't find any logged consumption lines for this Brew, so I can't return inventory safely. **Undo Brew was aborted** — nothing was deleted.")
-                                                    st.session_state[_confirm_key] = False
-                                                    # st.stop()  # disabled
-
-                                                for _, rr in sub.iterrows():
-                                                    ingn = str(rr.get(c_ing) or '')
-                                                    try:
-                                                        qty = float(rr.get(c_qty) or 0)
-                                                    except Exception:
-                                                        qty = 0.0
-                                                    if ingn and qty > 0:
-                                                        adjust_stock_for_ingredient(
-                                                            get_all_data(),
-                                                            ingn,
-                                                            float(qty),
-                                                            reason='Undo Brew',
-                                                            source=f"Batch #{batch_id} (Undo Brew)",
-                                                            destination='Inventory',
-                                                            ref_table='production_events',
-                                                            ref_id=int(brew_event_id),
-                                                            batch_id=int(batch_id),
-                                                            prod_event_id=int(brew_event_id),
-                                                        )
-                                            # Delete consumptions + event
-                                            try:
-                                                delete_data('production_consumptions', "prod_event_id = :eid AND batch_id = :bid", {'eid': int(brew_event_id), 'bid': int(batch_id)})
-                                            except Exception:
-                                                try:
-                                                    delete_data('production_consumptions', "prod_event_id = :eid", {'eid': int(brew_event_id)})
-                                                except Exception:
-                                                    pass
-                                            try:
-                                                # Delete Brew event
-                                                ev_df3 = get_all_data().get('production_events', pd.DataFrame())
-                                                e_id_col2 = _col(ev_df3, 'id_prod_event', 'id')
-                                                if e_id_col2:
-                                                    delete_data('production_events', f"{e_id_col2} = :id", {'id': int(brew_event_id)})
-                                                else:
-                                                    delete_data('production_events', "id_prod_event = :id", {'id': int(brew_event_id)})
-                                            except Exception:
-                                                pass
-
-                                            # Reset batch fields back to pre-brew state
-                                            try:
-                                                planned_col = _col(batches_df, 'planned_volume_l', 'planned_volume', 'batch_volume_l', 'volume_l')
-                                                planned_vol = float(selected_batch.get(planned_col) or 0) if planned_col else float(selected_batch.get('planned_volume_l') or 0)
-                                            except Exception:
-                                                planned_vol = 0.0
-                                            update_data('production_batches', {
-                                                'status': 'Planned',
-                                                'stage': 'Production Order',
-                                                'current_vessel': '',
-                                                'volume_remaining_l': planned_vol if planned_vol > 0 else None,
-                                                'brewed_volume_l': None,
-                                                'og': None,
-                                                'efficiency': None,
-                                            }, f"{b_id_col} = :id", {'id': batch_id})
-
-                                            # Clear any cached PDF bytes
-                                            try:
-                                                _pdf_state_key = f"prod_pdf_bytes_{batch_id}"
-                                                if _pdf_state_key in st.session_state:
-                                                    del st.session_state[_pdf_state_key]
-                                            except Exception:
-                                                pass
-
-                                            st.session_state[_confirm_key] = False
-                                            st.success("✅ Brew undone. Ingredients were returned to inventory.")
-                                            st.rerun()
-                                    with c_undo2:
-                                        if st.button("Cancel", key=f"undo_brew_cancel_{batch_id}", use_container_width=True):
-                                            st.session_state[_confirm_key] = False
-                                            st.rerun()
-
-                            st.markdown("---")
-
-
-                        # ---- RECOVER ORPHANED BREW CONSUMPTIONS (safety net) ----
-                        # If a Brew was undone or partially deleted in older versions and the consumption rows remain,
-                        # this lets admins restore inventory + log movements.
-                        if not brew_event_exists:
-                            try:
-                                data_r = get_all_data()
-                                cons_r = data_r.get('production_consumptions', pd.DataFrame())
-                                if cons_r is not None and not cons_r.empty:
-                                    c_bid2 = _col(cons_r, 'batch_id')
-                                    c_meta2 = _col(cons_r, 'meta')
-                                    c_eid2 = _col(cons_r, 'prod_event_id')
-                                    c_ing2 = _col(cons_r, 'ingredient_name')
-                                    c_qty2 = _col(cons_r, 'quantity')
-                                    c_pk2 = _col(cons_r, 'id_consumption', 'id')
-                                    sub_orph = cons_r.copy()
-                                    if c_bid2 and c_bid2 in sub_orph.columns:
-                                        sub_orph = sub_orph[pd.to_numeric(sub_orph[c_bid2], errors='coerce') == float(batch_id)]
-                                    if c_meta2 and c_meta2 in sub_orph.columns:
-                                        sub_orph = sub_orph[sub_orph[c_meta2].astype(str).str.contains('"event"\s*:\s*"Brew"', case=False, regex=True, na=False)]
-                                    # pick the most recent prod_event_id if present
-                                    if sub_orph is not None and not sub_orph.empty and c_eid2 and c_eid2 in sub_orph.columns:
-                                        pe = pd.to_numeric(sub_orph[c_eid2], errors='coerce')
-                                        if pe.notna().any():
-                                            latest_eid = int(pe.dropna().max())
-                                            sub_orph = sub_orph[pd.to_numeric(sub_orph[c_eid2], errors='coerce') == float(latest_eid)]
-                                        else:
-                                            latest_eid = None
-                                    else:
-                                        latest_eid = None
-
-                                    if sub_orph is not None and not sub_orph.empty:
-                                        st.markdown("### 🛠️ Recover inventory (orphaned Brew)")
-                                        st.caption("Found Brew consumption rows without a Brew event. You can restore inventory and log Stock History.")
-                                        rec_key = f"recover_orphan_brew_{batch_id}"
-                                        if not st.session_state.get(rec_key, False):
-                                            if st.button("Restore inventory from orphaned Brew rows", key=f"recover_orphan_btn_{batch_id}", use_container_width=True):
-                                                st.session_state[rec_key] = True
-                                                st.rerun()
-                                        else:
-                                            st.warning("This will **add back** the consumed quantities to inventory and then delete those orphaned consumption rows.")
-                                            c1r, c2r = st.columns(2)
-                                            with c1r:
-                                                if st.button("✅ Yes, restore inventory", key=f"recover_orphan_yes_{batch_id}", use_container_width=True, type="primary"):
-                                                    require_admin_action()
-                                                    # Return stock + log movement
-                                                    if c_ing2 and c_qty2:
-                                                        for _, rr in sub_orph.iterrows():
-                                                            ingn = str(rr.get(c_ing2) or '')
-                                                            try:
-                                                                qty = float(rr.get(c_qty2) or 0)
-                                                            except Exception:
-                                                                qty = 0.0
-                                                            if ingn and qty > 0:
-                                                                adjust_stock_for_ingredient(
-                                                                    get_all_data(),
-                                                                    ingn,
-                                                                    float(qty),
-                                                                    reason='Recovery (orphaned Brew)',
-                                                                    source=f"Batch #{batch_id} (Recovery)",
-                                                                    destination='Inventory',
-                                                                    ref_table='production_consumptions',
-                                                                    ref_id=int(latest_eid) if latest_eid is not None else None,
-                                                                    batch_id=int(batch_id),
-                                                                    prod_event_id=int(latest_eid) if latest_eid is not None else None,
-                                                                )
-                                                    # Delete those consumption rows by PK (safe)
-                                                    if c_pk2 and c_pk2 in sub_orph.columns:
-                                                        for _id in sub_orph[c_pk2].dropna().tolist():
-                                                            try:
-                                                                delete_data('production_consumptions', f"{c_pk2} = :id", {'id': int(_id)})
-                                                            except Exception:
-                                                                pass
-                                                    st.session_state[rec_key] = False
-                                                    st.success("✅ Inventory restored from orphaned Brew rows.")
-                                                    st.rerun()
-                                            with c2r:
-                                                if st.button("Cancel", key=f"recover_orphan_cancel_{batch_id}", use_container_width=True):
-                                                    st.session_state[rec_key] = False
-                                                    st.rerun()
-                            except Exception:
-                                pass
-
-                        action = st.selectbox("Add action", [
-                            'Brew', 'Reading', 'Dry Hop', 'Add Adjunct', 'Conditioning', 'Transfer', 'Kegging', 'Finish Batch'
-                        ], key=f'action_type_{batch_id}')
-
-                        # ---- BREW ----
-                        if action == 'Brew':
-                            # Prevent accidental double-consumption: Brew already recorded will disable "Record Brew"
-                            # (brew_event_exists / brew_event_id / brew_event_date computed above)
-                            if brew_event_exists:
-                                msg = "⚠️ Brew already recorded for this batch."
-                                if brew_event_date is not None and not pd.isna(brew_event_date):
-                                    msg += f" (Date: {str(brew_event_date)[:10]})"
-                                st.warning(msg)
-                                st.caption("Brew is disabled to avoid consuming inventory twice. You can still correct OG/Efficiency/Volume below (no inventory changes).")
-
-                                with st.form(f'brew_update_stats_{batch_id}', clear_on_submit=False):
-                                    c1, c2, c3 = st.columns(3)
-                                    with c1:
-                                        new_vol = st.number_input('Brewed volume (L)', min_value=0.0, value=float(selected_batch.get('brewed_volume_l') or planned_vol or 0), step=1.0)
-                                    with c2:
-                                        new_og = st.number_input('OG (°P)', min_value=0.0, value=float(selected_batch.get('og') or 0), step=0.1)
-                                    with c3:
-                                        new_eff = st.number_input('Efficiency (%)', min_value=0.0, max_value=100.0, value=float(selected_batch.get('efficiency') or 0), step=0.5)
-                                    notes2 = st.text_area('Notes (optional)', height=80)
-                                    upd = st.form_submit_button('Update Brew Stats', type='primary', use_container_width=True)
-
-                                if upd:
-                                    require_admin_action()
-                                    update_data('production_batches', {
-                                        'brewed_volume_l': float(new_vol),
-                                        'volume_remaining_l': float(new_vol),
-                                        'og': float(new_og) if new_og is not None else None,
-                                        'efficiency': float(new_eff) if new_eff is not None else None,
-                                    }, f"{b_id_col} = :id", {'id': batch_id})
-
-                                    if brew_event_id is not None:
-                                        try:
-                                            update_data('production_events', {
-                                                'meta': json.dumps({
-                                                    'action': 'Brew',
-                                                    'og': float(new_og) if new_og is not None else None,
-                                                    'efficiency': float(new_eff) if new_eff is not None else None,
-                                                    'volume_l': float(new_vol),
-                                                    'stats_updated': True,
-                                                    'notes_update': str(notes2 or ''),
-                                                }, ensure_ascii=False)
-                                            }, "id_prod_event = :eid", {'eid': brew_event_id})
-                                        except Exception:
-                                            pass
-
-                                    st.success("✅ Brew stats updated.")
-                                    st.rerun()
-                            # Equipment options
-                            eq_names = equipment_df[eq_name_col].astype(str).tolist() if equipment_df is not None and not equipment_df.empty and eq_name_col else []
-                            fermenter_opts = eq_names
-                            if eq_type_col and equipment_df is not None and not equipment_df.empty:
-                                fm = equipment_df[equipment_df[eq_type_col].astype(str).str.lower().str.contains('ferment', na=False)]
-                                fermenter_opts = fm[eq_name_col].astype(str).tolist() if not fm.empty else eq_names
-
-                            
-                            # Defaults (prefer existing batch values; fallback to recipe values when available)
-                            default_og = 0.0
-                            default_eff = 0.0
-                            try:
-                                default_og = float(selected_batch.get('og') or 0)
-                            except Exception:
-                                default_og = 0.0
-                            try:
-                                default_eff = float(selected_batch.get('efficiency') or 0)
-                            except Exception:
-                                default_eff = 0.0
-                            if (default_og <= 0 or default_eff <= 0) and recipes_df is not None and not recipes_df.empty:
-                                try:
-                                    rid0 = str(selected_batch.get(b_recipe_id_col) or '')
-                                    if rid0 and recipe_id_col:
-                                        mrec = recipes_df[recipes_df[recipe_id_col].astype(str) == rid0]
-                                        if not mrec.empty:
-                                            rrow = mrec.iloc[0]
-                                            if default_og <= 0:
-                                                og_col = _col(recipes_df, 'og', 'original_gravity', 'og_plato')
-                                                if og_col:
-                                                    default_og = float(rrow.get(og_col) or 0)
-                                            if default_eff <= 0:
-                                                eff_col = _col(recipes_df, 'efficiency', 'brewhouse_efficiency')
-                                                if eff_col:
-                                                    default_eff = float(rrow.get(eff_col) or 0)
-                                except Exception:
-                                    pass
-
-                            with st.form(f'brew_action_{batch_id}', clear_on_submit=True):
-                                r1, r2, r3, r4 = st.columns(4)
-                                with r1:
-                                    brew_date = st.date_input('Brew date', date.today())
-                                with r2:
-                                    actual_volume = st.number_input('Volume (L)', min_value=0.0, value=float(planned_vol or 0), step=1.0)
-                                with r3:
-                                    og_brew = st.number_input('OG (°P)', min_value=0.0, value=float(default_og or 0), step=0.1)
-                                with r4:
-                                    efficiency_brew = st.number_input('Efficiency (%)', min_value=0.0, max_value=100.0, value=float(default_eff or 0), step=0.5)
-
-                                c1, c2 = st.columns(2)
-                                with c1:
-                                    fermenter = st.selectbox('Fermenter', fermenter_opts if fermenter_opts else [''], index=0)
-                                with c2:
-                                    brewery = st.text_input('Brewery / location', value=str(selected_batch.get('brewery_id','') or ''))
-
-                                notes = st.text_area('Notes', height=90)
-
-                                st.markdown("**Ingredient consumption**")
-                                st.caption("You can **skip** ingredients, substitute ingredients, or add extra ingredients for this brew. Quantities entered here will be used for batch costing.")
-
-                                rid = str(selected_batch.get(b_recipe_id_col) or '')
-                                scale = _recipe_scale_factor(rid, float(actual_volume))
-
-                                # Ingredient options
-                                ing_name_col = _col(ingredients_df, 'name')
-                                all_ing_opts = []
-                                if ingredients_df is not None and not ingredients_df.empty and ing_name_col:
-                                    all_ing_opts = sorted(set(ingredients_df[ing_name_col].astype(str).dropna().tolist()))
-
-                                # UI-only labels (Manufacturer — Name)
-                                ing_label_map = _ingredient_name_label_map(ingredients_df)
-
-                                ri_recipe_col = _col(recipe_items_df, 'recipe_id', 'id_recipe')
-                                ri_ing_col = _col(recipe_items_df, 'ingredient_name', 'ingredient')
-                                ri_qty_col = _col(recipe_items_df, 'quantity')
-                                ri_unit_col = _col(recipe_items_df, 'unit')
-                                ri_id_col = _col(recipe_items_df, 'id_recipe_item', 'id')
-
-                                items = recipe_items_df.copy() if recipe_items_df is not None else pd.DataFrame()
-                                if not items.empty and ri_recipe_col and rid:
-                                    items = items[items[ri_recipe_col].astype(str) == str(rid)]
-
-                                confirmations = []  # (checked, chosen_ing, qty, unit, original_ing)
-                                if items.empty:
-                                    st.warning("No recipe items found for this recipe.")
-                                else:
-                                    for i, row in enumerate(items.to_dict('records')):
-                                        # Stable key base to avoid Streamlit state mismatches when the item order changes
-                                        _row_id = None
-                                        if ri_id_col:
-                                            try:
-                                                _row_id = row.get(ri_id_col)
-                                            except Exception:
-                                                _row_id = None
-                                        try:
-                                            _row_id = int(_row_id) if _row_id is not None and str(_row_id) != '' else None
-                                        except Exception:
-                                            _row_id = None
-                                        if _row_id is None:
-                                            _row_id = i
-                                        original_ing = str(row.get(ri_ing_col) or '')
-                                        # Robust numeric conversion: treat NaN/None as 0
-                                        try:
-                                            _qty_raw = row.get(ri_qty_col)
-                                            _qty_num = pd.to_numeric(_qty_raw, errors='coerce')
-                                            base_qty = 0.0 if pd.isna(_qty_num) else float(_qty_num)
-                                        except Exception:
-                                            base_qty = 0.0
-                                        unit = str(row.get(ri_unit_col) or '')
-                                        try:
-                                            _scale_num = pd.to_numeric(scale, errors='coerce')
-                                            _scale_num = 1.0 if pd.isna(_scale_num) else float(_scale_num)
-                                        except Exception:
-                                            _scale_num = 1.0
-                                        planned_qty = base_qty * _scale_num
-
-                                        # Build options including original even if it's not in the ingredients list
-                                        opts = list(all_ing_opts)
-                                        if original_ing and original_ing not in opts:
-                                            opts = [original_ing] + opts
-
-                                        # If the recipe stores a different casing/spacing than the Ingredients table,
-                                        # preselect the best exact normalized match so stock is adjusted by default.
-                                        if original_ing and str(original_ing) not in set(all_ing_opts):
-                                            try:
-                                                norm_orig = _norm_ing_name(original_ing)
-                                                ci_matches = [x for x in all_ing_opts if _norm_ing_name(x) == norm_orig]
-                                                if len(ci_matches) == 1 and ci_matches[0] in opts:
-                                                    # We'll keep original_ing for audit, but default the selectbox to the matched inventory name
-                                                    pass
-                                            except Exception:
-                                                pass
-                                        # Default selection: original name if present, else best normalized match (if unique)
-                                        _default_name = original_ing
-                                        if original_ing and str(original_ing) not in set(all_ing_opts):
-                                            try:
-                                                norm_orig = _norm_ing_name(original_ing)
-                                                ci_matches = [x for x in all_ing_opts if _norm_ing_name(x) == norm_orig]
-                                                if len(ci_matches) == 1:
-                                                    _default_name = ci_matches[0]
-                                            except Exception:
-                                                _default_name = original_ing
-                                        try:
-                                            default_index = opts.index(_default_name) if _default_name else 0
-                                        except Exception:
-                                            default_index = 0
-
-                                        cc1, cc2, cc3, cc4 = st.columns([1.1, 3, 2, 2])
-                                        with cc1:
-                                            checked = st.checkbox(
-                                                "Use",
-                                                value=True,
-                                                key=f"brew_ing_use_{batch_id}_{_row_id}",
-                                                help="Uncheck to skip this ingredient for this Brew (it won't be consumed or costed).",
-                                            )
-                                        with cc2:
-                                            chosen_ing = st.selectbox(
-                                                "Ingredient",
-                                                opts if opts else [''],
-                                                index=default_index if opts else 0,
-                                                format_func=lambda x: ing_label_map.get(str(x), str(x)) if str(x) else "",
-                                                key=f"brew_ing_pick_{batch_id}_{_row_id}",
-                                                disabled=not checked,
-                                            )
-                                        with cc3:
-                                            actual_qty = st.number_input(
-                                                f"Qty ({unit or 'unit'})",
-                                                min_value=0.0,
-                                                value=float(0.0 if (pd.isna(planned_qty) or not np.isfinite(float(planned_qty))) else planned_qty),
-                                                step=0.1,
-                                                key=f"brew_ing_qty_{batch_id}_{_row_id}",
-                                                help=f"Planned: {planned_qty:g} {unit}",
-                                                disabled=not checked,
-                                            )
-                                        with cc4:
-                                            if not checked:
-                                                st.caption("Skipped on this Brew")
-                                            elif original_ing and chosen_ing and chosen_ing != original_ing:
-                                                st.caption(f"Planned: {planned_qty:g} {unit}  •  Sub: {original_ing} → {chosen_ing}")
-                                            else:
-                                                st.caption(f"Planned: {planned_qty:g} {unit}")
-
-                                            # Force substitutions for items that aren't registered in Ingredients
-                                            if checked and chosen_ing and (str(chosen_ing) not in set(all_ing_opts)):
-                                                st.caption("⚠️ This name isn't registered in **Ingredients**. Pick a substitute from the dropdown so inventory can be adjusted.")
-
-                                        confirmations.append((checked, str(chosen_ing or original_ing), float(actual_qty), unit, original_ing))
-
-                                st.markdown("**Add extra ingredients (optional)**")
-                                st.caption("These items are consumed from stock during the brew and included in the batch cost.")
-                                extra_lines = []  # (ing, qty)
-                                for j in range(5):
-                                    ec1, ec2 = st.columns([3, 2])
-                                    with ec1:
-                                        ex_ing = st.selectbox(
-                                            f"Extra ingredient {j+1}",
-                                            [''] + (all_ing_opts if all_ing_opts else []),
-                                            index=0,
-                                            format_func=lambda x: ing_label_map.get(str(x), str(x)) if str(x) else "",
-                                            key=f"brew_extra_ing_{batch_id}_{j}",
-                                        )
-                                    with ec2:
-                                        ex_qty = st.number_input(
-                                            "Qty",
-                                            min_value=0.0,
-                                            value=0.0,
-                                            step=0.1,
-                                            key=f"brew_extra_qty_{batch_id}_{j}",
-                                        )
-                                    if ex_ing and ex_qty > 0:
-                                        extra_lines.append((str(ex_ing), float(ex_qty)))
-                                submit = st.form_submit_button('Record Brew', type='primary', use_container_width=True, disabled=brew_event_exists)
-
-                            if submit:
-                                require_admin_action()
-                                # --- Stock validation (prevents negative stock by default) ---
-                                required = {}
-
-                                def _qty_to_stock_unit(qty_val: float, from_unit: str, to_unit: str) -> float:
-                                    """Convert qty between common brewery units (g<->kg, ml<->l). Falls back to identity."""
-                                    try:
-                                        q = float(qty_val)
-                                    except Exception:
-                                        return 0.0
-                                    fu = str(from_unit or '').strip().lower()
-                                    tu = str(to_unit or '').strip().lower()
-                                    if not fu or not tu or fu == tu:
-                                        return q
-                                    # grams / kilograms
-                                    if fu in {'g', 'gram', 'grams'} and tu in {'kg', 'kilogram', 'kilograms'}:
-                                        return q / 1000.0
-                                    if fu in {'kg', 'kilogram', 'kilograms'} and tu in {'g', 'gram', 'grams'}:
-                                        return q * 1000.0
-                                    # milliliters / liters
-                                    if fu in {'ml', 'milliliter', 'milliliters'} and tu in {'l', 'lt', 'liter', 'liters'}:
-                                        return q / 1000.0
-                                    if fu in {'l', 'lt', 'liter', 'liters'} and tu in {'ml', 'milliliter', 'milliliters'}:
-                                        return q * 1000.0
-                                    return q
-
-                                for checked, ingn, qty, unit, orig_ing in confirmations:
-                                    if checked and ingn and float(qty) > 0:
-                                        _stock_unit = ''
-                                        try:
-                                            if ingredients_df is not None and not ingredients_df.empty:
-                                                _u0 = _col(ingredients_df, 'unit')
-                                                _r0 = _find_ingredient_row_by_name(ingredients_df, str(ingn))
-                                                if _r0 is not None and _u0 and _u0 in ingredients_df.columns:
-                                                    _stock_unit = str(_r0.get(_u0) or '')
-                                        except Exception:
-                                            _stock_unit = ''
-                                        _need = _qty_to_stock_unit(float(qty), str(unit or ''), _stock_unit)
-                                        required[str(ingn)] = float(required.get(str(ingn), 0.0)) + float(_need)
-                                for ingn, qty in extra_lines:
-                                    if ingn and float(qty) > 0:
-                                        required[str(ingn)] = float(required.get(str(ingn), 0.0)) + float(qty)
-
-                                insufficient = []
-                                unknown = []
-                                try:
-                                    if required and ingredients_df is not None and not ingredients_df.empty:
-                                        _n = _col(ingredients_df, 'name')
-                                        _s = _col(ingredients_df, 'stock', 'quantity_in_stock')
-                                        _u = _col(ingredients_df, 'unit')
-                                        if _n and _s:
-                                            for ingn, need in required.items():
-                                                m_ing = ingredients_df[ingredients_df[_n].astype(str) == str(ingn)]
-                                                if m_ing.empty:
-                                                    unknown.append((ingn, need))
-                                                    continue
-                                                row = m_ing.iloc[0]
-                                                have = float(row[_s] or 0)
-                                                unit0 = str(row[_u]) if _u and _u in ingredients_df.columns and row[_u] is not None else ''
-                                                if have + 1e-9 < float(need):
-                                                    insufficient.append((ingn, have, need, unit0))
-                                except Exception:
-                                    pass
-
-                                if insufficient:
-                                    st.error("Insufficient inventory for this Brew (nothing was recorded):")
-                                    for ingn, have, need, unit0 in insufficient:
-                                        st.write(f"- {ingn}: have {have:g} {unit0} / need {need:g} {unit0}")
-                                    # st.stop()  # disabled
-
-                                if unknown:
-                                    st.error("Some ingredients are not registered in **Ingredients**, so I can't adjust inventory. Please choose substitutes from the dropdown before recording Brew:")
-                                    for ingn, need in unknown:
-                                        st.write(f"- {ingn}: need {need:g}")
-                                    # st.stop()  # disabled
-                                if not fermenter:
-                                    st.error('Please select a fermenter.')
-                                elif not _vessel_is_free(fermenter, batch_id):
-                                    st.error('This fermenter is already occupied by another active batch.')
-                                elif not _vessel_capacity_ok(fermenter, float(actual_volume)):
-                                    st.error('Selected fermenter capacity is lower than the batch volume.')
-                                else:
-                                    # Create event
-                                    ev_id = insert_data('production_events', {
-                                        'batch_id': batch_id,
-                                        'event_type': 'Brew',
-                                        'event_date': pd.Timestamp(brew_date),
-                                        'from_vessel': '',
-                                        'to_vessel': fermenter,
-                                        'notes': notes,
-                                        'created_by': st.session_state.get('auth_user', 'admin'),
-                                        'meta': json.dumps({'action': 'Brew', 'og': float(og_brew) if og_brew is not None else None, 'efficiency': float(efficiency_brew) if efficiency_brew is not None else None, 'volume_l': float(actual_volume)}, ensure_ascii=False),
-                                    })
-
-                                    # Consume ingredients
-                                    total_cost = 0.0
-                                    for checked, ingn, qty, unit, orig_ing in confirmations:
-                                        if not checked or not ingn or qty <= 0:
-                                            continue
-                                        unit0, unit_cost = get_ingredient_unit_and_cost(get_all_data(), ingn)
-                                        qty_stock = _qty_to_stock_unit(float(qty), str(unit or ''), str(unit0 or unit or ''))
-                                        line_cost = float(qty_stock) * float(unit_cost or 0)
-                                        total_cost += line_cost
-                                        adjust_stock_for_ingredient(get_all_data(), ingn, -float(qty_stock), reason='Brew', destination=f"Batch #{batch_id} (Brew)", ref_table='production_events', ref_id=int(ev_id) if ev_id is not None else None, batch_id=int(batch_id), prod_event_id=int(ev_id) if ev_id is not None else None)
-                                        meta = {'event': 'Brew', 'source': 'recipe'}
-                                        _ing_id_val = ''
-                                        try:
-                                            _idc0 = _col(ingredients_df, 'id_ingredient', 'ingredient_id', 'id')
-                                            if _idc0:
-                                                _r0 = _find_ingredient_row_by_name(ingredients_df, ingn)
-                                                if _r0 is not None:
-                                                    _ing_id_val = str(_r0.get(_idc0) or '')
-                                        except Exception:
-                                            _ing_id_val = ''
-                                        if orig_ing and str(orig_ing) != str(ingn):
-                                            meta = {'event': 'Brew', 'source': 'substitute', 'original_ingredient': orig_ing}
-                                        insert_data('production_consumptions', {
-                                            'batch_id': batch_id,
-                                            'prod_event_id': int(ev_id) if ev_id is not None else None,
-                                            'ingredient_id': str(_ing_id_val or ''),
-                                            'ingredient_name': ingn,
-                                            'quantity': float(qty),
-                                            'unit': str(unit0 or unit or ''),
-                                            'unit_cost': float(unit_cost or 0),
-                                            'total_cost': float(line_cost),
-                                            'meta': json.dumps(meta, ensure_ascii=False),
-                                        })
-
-                                    # Extra ingredients
-                                    for ingn, qty in extra_lines:
-                                        if not ingn or qty <= 0:
-                                            continue
-                                        unit0, unit_cost = get_ingredient_unit_and_cost(get_all_data(), ingn)
-                                        line_cost = float(qty) * float(unit_cost or 0)
-                                        total_cost += line_cost
-                                        adjust_stock_for_ingredient(get_all_data(), ingn, -float(qty), reason='Brew', destination=f"Batch #{batch_id} (Brew)", ref_table='production_events', ref_id=int(ev_id) if ev_id is not None else None, batch_id=int(batch_id), prod_event_id=int(ev_id) if ev_id is not None else None)
-                                        _ing_id_val = ''
-                                        try:
-                                            _idc0 = _col(ingredients_df, 'id_ingredient', 'ingredient_id', 'id')
-                                            if _idc0:
-                                                _r0 = _find_ingredient_row_by_name(ingredients_df, ingn)
-                                                if _r0 is not None:
-                                                    _ing_id_val = str(_r0.get(_idc0) or '')
-                                        except Exception:
-                                            _ing_id_val = ''
-                                        insert_data('production_consumptions', {
-                                            'batch_id': batch_id,
-                                            'prod_event_id': int(ev_id) if ev_id is not None else None,
-                                            'ingredient_id': str(_ing_id_val or ''),
-                                            'ingredient_name': ingn,
-                                            'quantity': float(qty),
-                                            'unit': unit0 or '',
-                                            'unit_cost': float(unit_cost or 0),
-                                            'total_cost': float(line_cost),
-                                            'meta': json.dumps({'event': 'Brew', 'source': 'extra'}, ensure_ascii=False),
-                                        })
-                                    update_data('production_batches', {
-                                        'status': 'In Progress',
-                                        'stage': 'Fermenting',
-                                        'current_vessel': fermenter,
-                                        'volume_remaining_l': float(actual_volume),
-                                        'brewed_volume_l': float(actual_volume),
-                                        'og': float(og_brew) if og_brew is not None else None,
-                                        'efficiency': float(efficiency_brew) if efficiency_brew is not None else None,
-                                    },  f"{b_id_col} = :id", {'id': batch_id})
-
-                                    st.success(f"✅ Brew recorded. Materials cost logged: {total_cost:.2f}")
-                                    st.rerun()
-
-
-                                                # ---- READING (Fermentation) ----
-                        if action == 'Reading':
-                            st.caption("Log fermentation readings (add as many as you want over time).")
-
-                            # Existing readings for this batch
-                            def _safe_json_load(_s):
-                                try:
-                                    if _s is None:
-                                        return {}
-                                    if isinstance(_s, dict):
-                                        return _s
-                                    _ss = str(_s)
-                                    if not _ss or _ss.strip().lower() in {"nan", "none"}:
-                                        return {}
-                                    return json.loads(_ss)
-                                except Exception:
-                                    return {}
-
-                            try:
-                                _etype = _col(events_df, 'event_type', 'type')
-                                _edate = _col(events_df, 'event_date', 'date')
-                                _emeta = _col(events_df, 'meta')
-                                _ebid = _col(events_df, 'batch_id')
-                                _enotes = _col(events_df, 'notes')
-                                existing_r = pd.DataFrame()
-                                if events_df is not None and not events_df.empty and _etype and _ebid:
-                                    existing_r = events_df[events_df[_ebid] == batch_id].copy()
-                                    existing_r = existing_r[existing_r[_etype].astype(str).str.lower() == 'reading']
-                                    if not existing_r.empty and _edate:
-                                        existing_r[_edate] = pd.to_datetime(existing_r[_edate], errors='coerce')
-                                        existing_r = existing_r.sort_values(_edate)
-                                    if not existing_r.empty and _emeta and _emeta in existing_r.columns:
-                                        metas = existing_r[_emeta].apply(_safe_json_load)
-                                        existing_r['Gravity (°P)'] = metas.apply(lambda d: d.get('gravity_plato') if isinstance(d, dict) else None)
-                                        existing_r['Temp (°C)'] = metas.apply(lambda d: d.get('temp_c') if isinstance(d, dict) else None)
-                                        existing_r['Pressure (bar)'] = metas.apply(lambda d: d.get('pressure_bar') if isinstance(d, dict) else None)
-                                        existing_r['pH'] = metas.apply(lambda d: d.get('ph') if isinstance(d, dict) else None)
-                                    if _enotes and _enotes in existing_r.columns:
-                                        existing_r['Notes'] = existing_r[_enotes]
-                                    else:
-                                        existing_r['Notes'] = None
-                            except Exception:
-                                existing_r = pd.DataFrame()
-
-                            if existing_r is not None and not existing_r.empty:
-                                with st.expander("Existing readings", expanded=False):
-                                    show_cols = []
-                                    if '_edate' in locals() and _edate and _edate in existing_r.columns:
-                                        show_cols.append(_edate)
-                                    for _c in ('Gravity (°P)', 'Temp (°C)', 'Pressure (bar)', 'pH', 'Notes'):
-                                        if _c in existing_r.columns:
-                                            show_cols.append(_c)
-                                    st.dataframe(existing_r[show_cols], use_container_width=True)
-
-                                    # Delete a specific existing reading (with confirmation)
-                                    try:
-                                        _eid = _col(existing_r, 'id_event', 'event_id', 'id')
-                                    except Exception:
-                                        _eid = None
-                                    if _eid and _eid in existing_r.columns:
-                                        # Build labels for selection
-                                        _labels = {}
-                                        for _, _rr in existing_r.iterrows():
-                                            rid = _rr.get(_eid)
-                                            # Timestamp label
-                                            dlabel = ""
-                                            try:
-                                                if _edate and _edate in existing_r.columns:
-                                                    dlabel = pd.to_datetime(_rr.get(_edate), errors='coerce').strftime('%Y-%m-%d %H:%M')
-                                            except Exception:
-                                                dlabel = str(_rr.get(_edate, ''))[:16]
-                                            g = _rr.get('Gravity (°P)', None)
-                                            t = _rr.get('Temp (°C)', None)
-                                            p = _rr.get('Pressure (bar)', None)
-                                            parts = [dlabel]
-                                            if g is not None and not pd.isna(g):
-                                                parts.append(f"{g}°P")
-                                            if t is not None and not pd.isna(t):
-                                                parts.append(f"{t}°C")
-                                            if p is not None and not pd.isna(p):
-                                                parts.append(f"{p} bar")
-                                            _labels[rid] = " — ".join([parts[0], ", ".join(parts[1:])]) if len(parts) > 1 else parts[0]
-
-                                        st.markdown("**Delete a reading**")
-                                        sel_id = st.selectbox(
-                                            "Select an existing reading",
-                                            options=list(_labels.keys()),
-                                            format_func=lambda x: _labels.get(x, str(x)),
-                                            key=f"del_reading_select_{batch_id}",
-                                        )
-                                        _confirm_key = f"del_reading_confirm_{batch_id}"
-                                        if _confirm_key not in st.session_state:
-                                            st.session_state[_confirm_key] = False
-
-                                        if st.button("Delete selected reading", type="secondary", use_container_width=False, key=f"del_reading_btn_{batch_id}"):
-                                            st.session_state[_confirm_key] = True
-
-                                        if st.session_state.get(_confirm_key) and sel_id is not None:
-                                            st.warning("This will permanently delete the selected reading. Continue?")
-                                            cc1, cc2 = st.columns(2)
-                                            with cc1:
-                                                if st.button("Yes, delete", type="primary", use_container_width=True, key=f"del_reading_yes_{batch_id}"):
-                                                    require_admin_action()
-                                                    try:
-                                                        delete_data('production_events', f"{_eid} = :id", {'id': sel_id})
-                                                        st.success("✅ Reading deleted.")
-                                                    except Exception as _ex:
-                                                        st.error(f"Failed to delete reading: {_ex}")
-                                                    st.session_state[_confirm_key] = False
-                                                    st.rerun()
-                                            with cc2:
-                                                if st.button("Cancel", use_container_width=True, key=f"del_reading_cancel_{batch_id}"):
-                                                    st.session_state[_confirm_key] = False
-                                                    st.rerun()
-
-                            st.markdown("**Add new readings**")
-                            _editor_key = f"reading_editor_{batch_id}"
-                            if _editor_key not in st.session_state:
-                                st.session_state[_editor_key] = pd.DataFrame([{
-                                    'Date': date.today(),
-                                    'Time': datetime.now().time().replace(second=0, microsecond=0),
-                                    'Gravity (°P)': None,
-                                    'Temp (°C)': None,
-                                    'Pressure (bar)': None,
-                                    'pH': None,
-                                    'Notes': '',
-                                }])
-
-                            new_readings_df = st.data_editor(
-                                st.session_state[_editor_key],
-                                num_rows="dynamic",
-                                use_container_width=True,
-                                key=f"reading_editor_widget_{batch_id}",
-                            )
-
-                            c1, c2 = st.columns([1, 3])
-                            with c1:
-                                save_readings = st.button("Save readings", type="primary", use_container_width=True)
-                            with c2:
-                                if st.button("Clear new rows (does not delete existing)", use_container_width=True):
-                                    st.session_state[_editor_key] = pd.DataFrame([{
-                                        'Date': date.today(),
-                                        'Time': datetime.now().time().replace(second=0, microsecond=0),
-                                        'Gravity (°P)': None,
-                                        'Temp (°C)': None,
-                                        'Pressure (bar)': None,
-                                        'pH': None,
-                                        'Notes': '',
-                                    }])
-                                    st.rerun()
-
-                            if save_readings:
-                                require_admin_action()
-                                if new_readings_df is None or new_readings_df.empty:
-                                    st.error("Please add at least one reading row.")
-                                else:
-                                    # Build a set of existing timestamps to avoid accidental duplicates
-                                    existing_ts = set()
-                                    try:
-                                        if existing_r is not None and not existing_r.empty and '_edate' in locals() and _edate and _edate in existing_r.columns:
-                                            for _v in pd.to_datetime(existing_r[_edate], errors='coerce').dropna().tolist():
-                                                existing_ts.add(pd.Timestamp(_v).to_pydatetime().replace(tzinfo=None))
-                                    except Exception:
-                                        existing_ts = set()
-
-                                    inserted = 0
-                                    skipped = 0
-                                    for _, row in new_readings_df.iterrows():
-                                        # Skip fully empty rows
-                                        vals = {
-                                            'Gravity (°P)': row.get('Gravity (°P)', None),
-                                            'Temp (°C)': row.get('Temp (°C)', None),
-                                            'Pressure (bar)': row.get('Pressure (bar)', None),
-                                            'pH': row.get('pH', None),
-                                        }
-                                        notes = row.get('Notes', '')
-                                        is_all_blank = True
-                                        for _vv in vals.values():
-                                            try:
-                                                if _vv is not None and not (isinstance(_vv, float) and pd.isna(_vv)) and str(_vv) != '':
-                                                    is_all_blank = False
-                                            except Exception:
-                                                pass
-                                        if isinstance(notes, str) and notes.strip():
-                                            is_all_blank = False
-                                        if is_all_blank:
-                                            continue
-
-                                        # Parse date/time
-                                        d0 = row.get('Date', date.today())
-                                        t0 = row.get('Time', datetime.now().time().replace(second=0, microsecond=0))
-                                        try:
-                                            if isinstance(d0, str):
-                                                d0 = pd.to_datetime(d0, errors='coerce').date()
-                                        except Exception:
-                                            d0 = date.today()
-                                        try:
-                                            if isinstance(t0, str):
-                                                _tt = pd.to_datetime(t0, errors='coerce')
-                                                if pd.isna(_tt):
-                                                    t0 = datetime.now().time().replace(second=0, microsecond=0)
-                                                else:
-                                                    t0 = _tt.time()
-                                        except Exception:
-                                            t0 = datetime.now().time().replace(second=0, microsecond=0)
-
-                                        try:
-                                            dt_val = datetime.combine(d0, t0)
-                                        except Exception:
-                                            dt_val = datetime.now()
-
-                                        dt_plain = dt_val.replace(tzinfo=None)
-                                        if dt_plain in existing_ts:
-                                            skipped += 1
-                                            continue
-
-                                        meta = {
-                                            'action': 'Reading',
-                                            'gravity_plato': (float(row.get('Gravity (°P)')) if row.get('Gravity (°P)') is not None and str(row.get('Gravity (°P)')) != '' and not pd.isna(row.get('Gravity (°P)')) else None),
-                                            'temp_c': (float(row.get('Temp (°C)')) if row.get('Temp (°C)') is not None and str(row.get('Temp (°C)')) != '' and not pd.isna(row.get('Temp (°C)')) else None),
-                                            'pressure_bar': (float(row.get('Pressure (bar)')) if row.get('Pressure (bar)') is not None and str(row.get('Pressure (bar)')) != '' and not pd.isna(row.get('Pressure (bar)')) else None),
-                                            'ph': (float(row.get('pH')) if row.get('pH') is not None and str(row.get('pH')) != '' and not pd.isna(row.get('pH')) else None),
-                                        }
-
-                                        insert_data('production_events', {
-                                            'batch_id': batch_id,
-                                            'event_type': 'Reading',
-                                            'event_date': pd.Timestamp(dt_val),
-                                            'from_vessel': current_vessel,
-                                            'to_vessel': current_vessel,
-                                            'notes': (notes if isinstance(notes, str) else ''),
-                                            'created_by': st.session_state.get('auth_user', 'admin'),
-                                            'meta': json.dumps(meta, ensure_ascii=False),
-                                        })
-
-                                        inserted += 1
-                                        existing_ts.add(dt_plain)
-
-                                    if inserted == 0 and skipped == 0:
-                                        st.error("No valid reading rows to save.")
-                                    else:
-                                        msg = f"✅ Saved {inserted} reading(s)."
-                                        if skipped:
-                                            msg += f" Skipped {skipped} duplicate timestamp(s)."
-                                        st.success(msg)
-
-                                        # Reset the editor to one empty row
-                                        st.session_state[_editor_key] = pd.DataFrame([{
-                                            'Date': date.today(),
-                                            'Time': datetime.now().time().replace(second=0, microsecond=0),
-                                            'Gravity (°P)': None,
-                                            'Temp (°C)': None,
-                                            'Pressure (bar)': None,
-                                            'pH': None,
-                                            'Notes': '',
-                                        }])
-                                        st.rerun()
-# ---- DRY HOP / ADJUNCT ----
-                        if action in {'Dry Hop', 'Add Adjunct'}:
-                            is_dryhop = (action == 'Dry Hop')
-                            st.caption("Consumes ingredients from stock and logs an event.")
-
-                            ing_name_col = _col(ingredients_df, 'name')
-                            ing_cat_col = _col(ingredients_df, 'category')
-                            options = []
-                            if ingredients_df is not None and not ingredients_df.empty and ing_name_col:
-                                if is_dryhop and ing_cat_col:
-                                    m = ingredients_df[ingredients_df[ing_cat_col].astype(str).str.lower().str.contains('hop', na=False)]
-                                    options = m[ing_name_col].astype(str).tolist() if not m.empty else ingredients_df[ing_name_col].astype(str).tolist()
-                                else:
-                                    options = ingredients_df[ing_name_col].astype(str).tolist()
-
-                            # UI-only labels (Manufacturer — Name)
-                            ing_label_map = _ingredient_name_label_map(ingredients_df)
-
-                            with st.form(f'addition_action_{batch_id}_{action}', clear_on_submit=True):
-                                d = st.date_input('Date', date.today())
-                                notes = st.text_area('Notes', height=80)
-                                st.markdown('**Additions**')
-                                lines = []
-                                for i in range(5):
-                                    cc1, cc2 = st.columns([3, 1])
-                                    with cc1:
-                                        ing = st.selectbox(
-                                            f"Ingredient {i+1}",
-                                            [''] + options,
-                                            index=0,
-                                            format_func=lambda x: ing_label_map.get(str(x), str(x)) if str(x) else "",
-                                            key=f"add_{batch_id}_{action}_{i}",
-                                        )
-                                    with cc2:
-                                        qty = st.number_input("Qty", min_value=0.0, value=0.0, step=0.1, key=f"add_qty_{batch_id}_{action}_{i}")
-                                    if ing and qty > 0:
-                                        unit, _ = get_ingredient_unit_and_cost(get_all_data(), ing)
-                                        lines.append((ing, float(qty), unit or ''))
-
-                                submit = st.form_submit_button(f"Record {action}", type='primary', use_container_width=True)
-
-                            if submit:
-                                require_admin_action()
-                                if not lines:
-                                    st.error('Please add at least one ingredient line.')
-                                else:
-                                    ev_id = insert_data('production_events', {
-                                        'batch_id': batch_id,
-                                        'event_type': action,
-                                        'event_date': pd.Timestamp(d),
-                                        'from_vessel': current_vessel,
-                                        'to_vessel': current_vessel,
-                                        'notes': notes,
-                                        'created_by': st.session_state.get('auth_user', 'admin'),
-                                        'meta': json.dumps({'action': action}, ensure_ascii=False),
-                                    })
-                                    total_cost = 0.0
-                                    for ing, qty, unit in lines:
-                                        unit0, unit_cost = get_ingredient_unit_and_cost(get_all_data(), ing)
-                                        line_cost = float(qty) * float(unit_cost or 0)
-                                        total_cost += line_cost
-                                        adjust_stock_for_ingredient(get_all_data(), ing, -float(qty), reason=str(action), destination=f"Batch #{batch_id} ({action})", ref_table='production_events', ref_id=int(ev_id) if ev_id is not None else None, batch_id=int(batch_id), prod_event_id=int(ev_id) if ev_id is not None else None)
-                                        insert_data('production_consumptions', {
-                                            'batch_id': batch_id,
-                                            'prod_event_id': int(ev_id) if ev_id is not None else None,
-                                            'ingredient_id': '',
-                                            'ingredient_name': ing,
-                                            'quantity': float(qty),
-                                            'unit': unit0 or unit,
-                                            'unit_cost': float(unit_cost or 0),
-                                            'total_cost': float(line_cost),
-                                            'meta': json.dumps({'event': action}, ensure_ascii=False),
-                                        })
-
-                                    st.success(f"✅ {action} recorded. Cost logged: {total_cost:.2f}")
-                                    st.rerun()
-
-                        # ---- CONDITIONING ----
-                        if action == 'Conditioning':
-                            with st.form(f'conditioning_{batch_id}', clear_on_submit=True):
-                                d = st.date_input('Date', date.today())
-                                target_temp = st.number_input('Target temperature (°C)', value=2.0, step=0.5)
-                                notes = st.text_area('Notes', height=80)
-                                submit = st.form_submit_button('Record Conditioning', type='primary', use_container_width=True)
-
-                            if submit:
-                                require_admin_action()
-                                insert_data('production_events', {
-                                    'batch_id': batch_id,
-                                    'event_type': 'Conditioning',
-                                    'event_date': pd.Timestamp(d),
-                                    'from_vessel': current_vessel,
-                                    'to_vessel': current_vessel,
-                                    'notes': notes,
-                                    'created_by': st.session_state.get('auth_user', 'admin'),
-                                    'meta': json.dumps({'target_temp_c': float(target_temp)}, ensure_ascii=False),
-                                })
-                                update_data('production_batches', {
-                                    'stage': 'Conditioning',
-                                }, f"{b_id_col} = :id", {'id': batch_id})
-                                st.success('✅ Conditioning recorded.')
-                                st.rerun()
-
-                        # ---- TRANSFER ----
-                        if action == 'Transfer':
-                            eq_names = equipment_df[eq_name_col].astype(str).tolist() if equipment_df is not None and not equipment_df.empty and eq_name_col else []
-                            with st.form(f'transfer_{batch_id}', clear_on_submit=True):
-                                d = st.date_input('Date', date.today())
-                                c1, c2 = st.columns(2)
-                                with c1:
-                                    from_v = st.text_input('From vessel', value=current_vessel)
-                                with c2:
-                                    to_v = st.selectbox('To vessel', [''] + eq_names, index=0)
-                                notes = st.text_area('Notes', height=80)
-                                submit = st.form_submit_button('Record Transfer', type='primary', use_container_width=True)
-
-                            if submit:
-                                require_admin_action()
-                                if not to_v:
-                                    st.error('Please select a destination vessel.')
-                                elif not _vessel_is_free(to_v, batch_id):
-                                    st.error('Destination vessel is occupied by another active batch.')
-                                elif not _vessel_capacity_ok(to_v, float(remaining_vol)):
-                                    st.error('Destination vessel capacity is lower than the remaining volume.')
-                                else:
-                                    insert_data('production_events', {
-                                        'batch_id': batch_id,
-                                        'event_type': 'Transfer',
-                                        'event_date': pd.Timestamp(d),
-                                        'from_vessel': from_v,
-                                        'to_vessel': to_v,
-                                        'notes': notes,
-                                        'created_by': st.session_state.get('auth_user', 'admin'),
-                                        'meta': json.dumps({'action': 'Transfer'}, ensure_ascii=False),
-                                    })
-                                    update_data('production_batches', {
-                                        'current_vessel': to_v,
-                                    }, f"{b_id_col} = :id", {'id': batch_id})
-                                    st.success('✅ Transfer recorded.')
-                                    st.rerun()
-
-                        # ---- KEGGING (via Composite Product) ----
-                        if action == 'Kegging':
-                            # Guard: you cannot keg if the batch has not been brewed (no wort/beer yet).
-                            try:
-                                _brew_cnt = query_to_df(
-                                    "SELECT COUNT(*) AS cnt FROM production_events WHERE batch_id = :bid AND LOWER(event_type) = 'brew'",
-                                    {"bid": batch_id},
-                                )
-                                brewed_ok = bool(_brew_cnt is not None and not _brew_cnt.empty and int(_brew_cnt.iloc[0].get('cnt', 0)) > 0)
-                            except Exception:
-                                brewed_ok = False
-
-                            try:
-                                remaining_ok = float(remaining_vol or 0) > 1e-9
-                            except Exception:
-                                remaining_ok = False
-
-                            if not brewed_ok or not remaining_ok:
-                                st.warning(
-                                    "Kegging is only available after the batch has been **brewed** and has beer volume remaining. "
-                                    "Record a **Brew** event first."
-                                )
-                            elif composites_df is None or composites_df.empty:
-                                st.warning('No composite products found. Create one in Products → Composite Products.')
-                            else:
-                                cid_col = _col(composites_df, 'id_composite', 'id')
-                                cname_col = _col(composites_df, 'name')
-                                c_recipe_name_col = _col(composites_df, 'recipe_name')
-                                c_out_unit_col = _col(composites_df, 'output_unit')
-
-                                comp_records = composites_df.to_dict('records')
-
-                                def _comp_label(r):
-                                    return f"{r.get(cname_col,'')} (#{r.get(cid_col,'')})"
-
-                                with st.form(f'kegging_{batch_id}', clear_on_submit=True):
-                                    d = st.date_input('Date', date.today())
-                                    comp = st.selectbox('Composite product', comp_records, format_func=_comp_label)
-                                    units_out = st.number_input('Units produced', min_value=1.0, value=10.0, step=1.0)
-                                    warehouse = st.text_input('Warehouse', value='Main')
-                                    notes = st.text_area('Notes', height=80)
-                                    submit = st.form_submit_button('Record Kegging', type='primary', use_container_width=True)
-
-                                if submit:
-                                    require_admin_action()
-                                    comp_id = int(comp.get(cid_col))
-                                    comp_name = str(comp.get(cname_col) or '')
-                                    comp_recipe_name = str(comp.get(c_recipe_name_col) or '')
-
-                                    # Safety: ensure same beer
-                                    if comp_recipe_name and str(selected_batch.get(b_recipe_name_col) or '') and comp_recipe_name != str(selected_batch.get(b_recipe_name_col) or ''):
-                                        st.error('This composite product is for a different beer/recipe than the selected batch.')
-                                    else:
-                                        # Load BOM
-                                        icid = _col(composite_items_df, 'composite_id')
-                                        ctype = _col(composite_items_df, 'component_type')
-                                        cname = _col(composite_items_df, 'component_name')
-                                        cqty = _col(composite_items_df, 'quantity')
-                                        cunit = _col(composite_items_df, 'unit')
-
-                                        bom = composite_items_df[composite_items_df[icid] == comp_id] if composite_items_df is not None and not composite_items_df.empty and icid else pd.DataFrame()
-                                        if bom.empty:
-                                            st.error('Composite product BOM is empty.')
-                                        else:
-                                            # Beer liters per unit
-                                            beer_row = bom[bom[ctype].astype(str).str.lower() == 'beer'] if ctype else pd.DataFrame()
-                                            if beer_row.empty:
-                                                st.error('Composite product must include a Beer component.')
-                                            else:
-                                                try:
-                                                    beer_l_per_unit = float(beer_row.iloc[0][cqty] or 0)
-                                                except Exception:
-                                                    beer_l_per_unit = 0
-
-                                                liters_needed = float(units_out) * float(beer_l_per_unit)
-                                                if liters_needed > float(remaining_vol) + 1e-9:
-                                                    st.error('Not enough beer volume remaining in the batch for this kegging run.')
-                                                else:
-                                                    # Validate packaging stock
-                                                    pkg_rows = bom[bom[ctype].astype(str).str.lower() != 'beer'] if ctype else pd.DataFrame()
-                                                    missing = []
-                                                    for _, r in pkg_rows.iterrows():
-                                                        ingn = str(r.get(cname) or '')
-                                                        per_unit = float(r.get(cqty) or 0)
-                                                        need = per_unit * float(units_out)
-                                                        # find current stock
-                                                        ing_df2 = get_all_data().get('ingredients', pd.DataFrame())
-                                                        ncol = _col(ing_df2, 'name')
-                                                        scol = _col(ing_df2, 'stock', 'quantity_in_stock')
-                                                        if not (ncol and scol) or ing_df2.empty:
-                                                            continue
-                                                        m = ing_df2[ing_df2[ncol].astype(str) == ingn]
-                                                        if m.empty:
-                                                            continue
-                                                        try:
-                                                            stock = float(m.iloc[0][scol] or 0)
-                                                        except Exception:
-                                                            stock = 0
-                                                        if stock + 1e-9 < need:
-                                                            missing.append(f"{ingn} (need {need:g})")
-
-                                                    if missing:
-                                                        st.error('Not enough packaging stock: ' + ', '.join(missing))
-                                                    else:
-                                                        # Log event
-                                                        ev_id = insert_data('production_events', {
-                                                            'batch_id': batch_id,
-                                                            'event_type': 'Kegging',
-                                                            'event_date': pd.Timestamp(d),
-                                                            'from_vessel': current_vessel,
-                                                            'to_vessel': current_vessel,
-                                                            'notes': notes,
-                                                            'created_by': st.session_state.get('auth_user', 'admin'),
-                                                            'meta': json.dumps({'composite_id': comp_id, 'composite_name': comp_name, 'units': float(units_out)}, ensure_ascii=False),
-                                                        })
-
-                                                        # Consume packaging + log
-                                                        total_pack_cost = 0.0
-                                                        for _, r in pkg_rows.iterrows():
-                                                            ingn = str(r.get(cname) or '')
-                                                            per_unit = float(r.get(cqty) or 0)
-                                                            need = per_unit * float(units_out)
-                                                            unit = str(r.get(cunit) or '')
-                                                            unit0, unit_cost = get_ingredient_unit_and_cost(get_all_data(), ingn)
-                                                            line_cost = float(need) * float(unit_cost or 0)
-                                                            total_pack_cost += line_cost
-                                                            adjust_stock_for_ingredient(get_all_data(), ingn, -float(need), reason='Kegging', destination=f"Batch #{batch_id} (Kegging)", ref_table='production_events', ref_id=int(ev_id) if ev_id is not None else None, batch_id=int(batch_id), prod_event_id=int(ev_id) if ev_id is not None else None)
-                                                            insert_data('production_consumptions', {
-                                                                'batch_id': batch_id,
-                                                                'prod_event_id': int(ev_id) if ev_id is not None else None,
-                                                                'ingredient_id': '',
-                                                                'ingredient_name': ingn,
-                                                                'quantity': float(need),
-                                                                'unit': unit0 or unit,
-                                                                'unit_cost': float(unit_cost or 0),
-                                                                'total_cost': float(line_cost),
-                                                                'meta': json.dumps({'event': 'Kegging', 'composite_id': comp_id}, ensure_ascii=False),
-                                                            })
-
-                                                        # Add finished goods inventory
-                                                        actual_cost_val = float(sum_production_costs(get_all_data(), batch_id) + total_pack_cost)
-                                                        unit_cost_val = (actual_cost_val / float(units_out)) if float(units_out) else 0.0
-                                                        insert_data('composite_inventory', {
-                                                            'composite_id': comp_id,
-                                                            'composite_name': comp_name,
-                                                            'warehouse': warehouse,
-                                                            'quantity_units': float(units_out),
-                                                            'movement_date': pd.to_datetime(d, utc=True),
-                                                            'reason': 'Kegging',
-                                                            'unit_cost': float(unit_cost_val),
-                                                            'total_cost': float(actual_cost_val),
-                                                            'notes': notes,
-                                                        })
-
-                                                        # Memorize latest kegging-based unit cost on the composite product
-                                                        try:
-                                                            update_data(
-                                                                'composite_products',
-                                                                {
-                                                                    'kegging_unit_cost': float(unit_cost_val),
-                                                                    'unit_price_source': 'kegging',
-                                                                    'last_unit_price_update': pd.Timestamp.utcnow(),
-                                                                    'price_currency': 'NOK',
-                                                                },
-                                                                "id_composite = :id",
-                                                                {'id': int(comp_id)},
-                                                            )
-                                                        except Exception:
-                                                            try:
-                                                                update_data(
-                                                                    'composite_products',
-                                                                    {
-                                                                        'kegging_unit_cost': float(unit_cost_val),
-                                                                        'unit_price_source': 'kegging',
-                                                                        'last_unit_price_update': pd.Timestamp.utcnow(),
-                                                                        'price_currency': 'NOK',
-                                                                    },
-                                                                    "id = :id",
-                                                                    {'id': int(comp_id)},
-                                                                )
-                                                            except Exception:
-                                                                pass
-
-                                                        # Keg run record
-                                                        insert_data('production_keg_runs', {
-                                                            'batch_id': batch_id,
-                                                            'product_name': str(selected_batch.get(b_recipe_name_col) or ''),
-                                                            'beer_volume_l': float(liters_needed),
-                                                            'warehouse': warehouse,
-                                                            'actual_cost': float(actual_cost_val),
-                                                            'notes': notes,
-                                                            'composite_id': comp_id,
-                                                            'composite_name': comp_name,
-                                                            'units_produced': float(units_out),
-                                                            'output_unit': str(comp.get(c_out_unit_col) or 'unit'),
-                                                        })
-
-                                                        # Update batch volume
-                                                        new_remaining = float(remaining_vol) - float(liters_needed)
-                                                        upd = {
-                                                            'volume_remaining_l': new_remaining,
-                                                            'stage': 'Kegging',
-                                                            'status': 'In Progress',
-                                                        }
-                                                        if new_remaining <= 1e-9:
-                                                            upd['stage'] = 'Ready to Finish'
-                                                        update_data('production_batches', upd, f"{b_id_col} = :id", {'id': batch_id})
-
-                                                        st.success('✅ Kegging recorded and finished goods added to inventory.')
-                                                        st.rerun()
-
-                        # ---- FINISH BATCH ----
-                        if action == 'Finish Batch':
-                            remaining = float(remaining_vol)
-                            loss_hint = f"{remaining:g} L" if remaining > 0 else "0 L"
-                            st.warning(f"Remaining beer in tank: {loss_hint}")
-                            
-                            with st.form(f'finish_{batch_id}', clear_on_submit=True):
-                                d = st.date_input('Finish date', date.today())
-                                
-                                # Opção de perdas
-                                loss_option = st.radio(
-                                    "Loss calculation method",
-                                    ["Automatic (mark remaining as loss)", "Manual loss input"],
-                                    horizontal=True,
-                                    key=f"loss_option_{batch_id}"
-                                )
-                                
-                                if loss_option == "Manual loss input":
-                                    col1, col2 = st.columns(2)
-                                    with col1:
-                                        manual_loss = st.number_input(
-                                            "Manual loss (L)", 
-                                            min_value=0.0, 
-                                            max_value=remaining,
-                                            value=0.0,
-                                            step=0.1,
-                                            key=f"manual_loss_{batch_id}"
-                                        )
-                                    with col2:
-                                        remaining_after_loss = remaining - manual_loss
-                                        st.metric("Remaining after loss", f"{remaining_after_loss:g} L")
-                                    
-                                    # Opção para o que fazer com o volume restante
-                                    remaining_action = st.radio(
-                                        "What happens to the remaining volume?",
-                                        ["Mark as loss (add to total loss)", "Keep in tank (don't finish)", "Transfer to serving tank"],
-                                        key=f"remaining_action_{batch_id}"
-                                    )
-                                    
-                                    if remaining_action == "Transfer to serving tank":
-                                        serving_tank = st.text_input("Serving tank name", key=f"serving_tank_{batch_id}")
-                                    else:
-                                        serving_tank = None
-                                else:
-                                    manual_loss = 0.0
-                                    remaining_action = "Mark as loss (add to total loss)"
-                                    serving_tank = None
-                                
-                                notes = st.text_area('Notes', height=80)
-                                submit = st.form_submit_button('Finish batch', type='primary', use_container_width=True)
-
-                            if submit:
-                                require_admin_action()
-                                
-                                if loss_option == "Manual loss input" and manual_loss > remaining:
-                                    st.error("Manual loss cannot exceed remaining volume!")
-                                    # st.stop()  # disabled
-                                    
-                                if loss_option == "Manual loss input" and manual_loss < 0:
-                                    st.error("Manual loss must be non-negative!")
-                                    # st.stop()  # disabled
-                                
-                                # Calcular perdas baseado na opção escolhida
-                                if loss_option == "Automatic (mark remaining as loss)":
-                                    loss_l = remaining
-                                    new_remaining = 0.0
-                                    final_vessel = ''
-                                    event_meta = {'loss_l': float(loss_l), 'loss_method': 'automatic'}
-                                else:
-                                    # Manual loss input
-                                    loss_l = manual_loss
-                                    new_remaining = remaining - manual_loss
-                                    
-                                    if remaining_action == "Mark as loss (add to total loss)":
-                                        # Add the remaining volume to loss as well
-                                        loss_l = remaining  # total loss = manual loss + remaining
-                                        new_remaining = 0.0
-                                        final_vessel = ''
-                                        event_meta = {
-                                            'loss_l': float(loss_l), 
-                                            'loss_method': 'manual',
-                                            'manual_loss': float(manual_loss),
-                                            'remaining_action': 'marked_as_loss'
-                                        }
-                                    elif remaining_action == "Keep in tank (don't finish)":
-                                        # Don't finish the batch, just record the loss
-                                        st.info("Batch not finished. Only loss recorded.")
-                                        final_vessel = current_vessel
-                                        event_meta = {
-                                            'loss_l': float(loss_l),
-                                            'loss_method': 'manual',
-                                            'manual_loss': float(manual_loss),
-                                            'remaining_action': 'kept_in_tank'
-                                        }
-                                    else:  # Transfer to serving tank
-                                        final_vessel = serving_tank
-                                        event_meta = {
-                                            'loss_l': float(loss_l),
-                                            'loss_method': 'manual',
-                                            'manual_loss': float(manual_loss),
-                                            'remaining_action': 'transferred_to_serving',
-                                            'serving_tank': serving_tank
-                                        }
-                                
-                                # Insert event
-                                insert_data('production_events', {
-                                    'batch_id': batch_id,
-                                    'event_type': 'Finish Batch',
-                                    'event_date': pd.Timestamp(d),
-                                    'from_vessel': current_vessel,
-                                    'to_vessel': final_vessel,
-                                    'notes': notes,
-                                    'created_by': st.session_state.get('auth_user', 'admin'),
-                                    'meta': json.dumps(event_meta, ensure_ascii=False),
-                                })
-                                
-                                # Update batch
-                                prior_loss = float(selected_batch.get(b_loss_col) or 0) if b_loss_col else 0.0
-                                
-                                update_dict = {
-                                    'loss_l': float(prior_loss) + float(loss_l),
-                                    'volume_remaining_l': new_remaining,
-                                    'finished_date': d,
-                                }
-                                
-                                # Only mark as completed if we're actually finishing
-                                if remaining_action in ["Mark as loss (add to total loss)", "Transfer to serving tank"]:
-                                    update_dict['status'] = 'Completed'
-                                    update_dict['stage'] = 'Completed'
-                                
-                                if remaining_action == "Transfer to serving tank":
-                                    update_dict['current_vessel'] = serving_tank
-                                
-                                update_data('production_batches', 
-                                           update_dict,
-                                           f"{b_id_col} = :id", 
-                                           {'id': batch_id})
-                                
-                                if remaining_action == "Keep in tank (don't finish)":
-                                    st.success(f'✅ Loss of {loss_l:g} L recorded. Batch remains active in {current_vessel}.')
-                                else:
-                                    st.success(f'✅ Batch completed. Total loss: {loss_l:g} L')
-                                
-                                st.rerun()
-
-    with tab_reports:
-        st.subheader("Production reports")
-
-        report_mode = st.radio(
-            "Report view",
-            ["Finished Orders", "Batch report"],
-            horizontal=True,
-            key="prod_reports_mode",
-        )
-
-        def _is_finished_status(s: str | None) -> bool:
-            s0 = (s or "").strip().lower()
-            return s0 in {"completed", "done", "finished", "cancelled", "canceled"}
-
-        if report_mode == "Finished Orders":
-            st.subheader("Finished / cancelled orders")
-
-            if batches_df is None or batches_df.empty:
-                st.info("No batches yet.")
-            else:
-                viewf = batches_df.copy()
-
-                # Filter finished/cancelled when we have a status column
-                if b_status_col and b_status_col in viewf.columns:
-                    try:
-                        viewf = viewf[viewf[b_status_col].astype(str).apply(_is_finished_status)]
-                    except Exception:
-                        pass
-                else:
-                    st.caption("Note: couldn't find a status column in production_batches, so showing all batches.")
-
-                if viewf.empty:
-                    st.info("No finished/cancelled orders yet.")
-                else:
-                    # Sort (finished_date/cancelled_at/planned_date) when available
-                    sort_cols = []
-                    for c in ["finished_date", "cancelled_at", b_planned_date_col]:
-                        if c and c in viewf.columns:
-                            sort_cols.append(c)
-                    for c in sort_cols:
-                        try:
-                            viewf[c] = pd.to_datetime(viewf[c], errors="coerce")
-                        except Exception:
-                            pass
-                    if sort_cols:
-                        try:
-                            viewf = viewf.sort_values(sort_cols[0], ascending=False)
-                        except Exception:
-                            pass
-
-                    cols_show = []
-                    for c in [b_id_col, b_code_col, "recipe_name", b_planned_date_col, "finished_date", "cancelled_at", b_status_col, "cancelled_reason"]:
-                        if c and c in viewf.columns and c not in cols_show:
-                            cols_show.append(c)
-                    if not cols_show:
-                        cols_show = list(viewf.columns)[:12]
-
-                    st.dataframe(viewf[cols_show], use_container_width=True)
-
-                    st.markdown("---")
-                    records_f = viewf.to_dict("records")
-
-                    # Only show selector + PDF if we can resolve an ID
-                    if not b_id_col:
-                        st.warning("Couldn't resolve the batch ID column, so PDF generation is disabled here.")
-                    else:
-                        sel_f = st.selectbox(
-                            "Select finished/cancelled order",
-                            records_f,
-                            format_func=lambda r: f"#{r.get(b_id_col)} {r.get(b_code_col) if b_code_col else r.get('batch_code','')} {r.get('recipe_name','')}",
-                            key="prod_finished_select",
-                        )
-                        if sel_f:
-                            try:
-                                fid = int(sel_f.get(b_id_col))
-                            except Exception:
-                                fid = None
-
-                            if fid is None:
-                                st.warning("Couldn't read this batch ID.")
-                            else:
-                                fstatus = str(sel_f.get(b_status_col) or "")
-                                if fstatus:
-                                    st.caption(f"Status: {fstatus}")
-
-                                total_cost = sum_production_costs(get_all_data(), fid)
-                                st.metric("Total logged materials cost", f"{total_cost:.2f}")
-
-                                _pdf_key = f"prod_report_pdf_finished_{fid}"
-                                if st.button("Generate PDF report", key=f"gen_pdf_finished_{fid}", use_container_width=True):
-                                    st.session_state[_pdf_key] = generate_production_report_pdf_bytes(fid)
-                                if _pdf_key in st.session_state:
-                                    st.download_button(
-                                        "⬇️ Download PDF",
-                                        data=st.session_state[_pdf_key],
-                                        file_name=f"production_report_batch_{fid}.pdf",
-                                        mime="application/pdf",
-                                        use_container_width=True,
-                                        key=f"dl_pdf_finished_{fid}",
-                                    )
-
-        else:  # Batch report
-            st.subheader("Batch report")
-
-            if batches_df is None or batches_df.empty:
-                st.info("No batches yet.")
-            else:
-                records = batches_df.to_dict("records")
-
-                if not b_id_col:
-                    st.warning("Couldn't resolve the batch ID column, so PDF generation is disabled here.")
-                else:
-                    selected = st.selectbox(
-                        "Select batch",
-                        records,
-                        format_func=lambda r: f"#{r.get(b_id_col)} {r.get(b_code_col) if b_code_col else r.get('batch_code','')} {r.get('recipe_name','')}",
-                        key="prod_batch_report_select",
-                    )
-
-                    try:
-                        batch_id = int(selected.get(b_id_col))
-                    except Exception:
-                        batch_id = None
-
-                    if batch_id is None:
-                        st.warning("Couldn't read this batch ID.")
-                    else:
-                        total_cost = sum_production_costs(get_all_data(), batch_id)
-                        st.metric("Total logged materials cost", f"{total_cost:.2f}")
-
-                        _pdf_key = f"prod_report_pdf_{batch_id}"
-                        if st.button("Generate PDF report", use_container_width=True, key=f"gen_pdf_any_{batch_id}"):
-                            st.session_state[_pdf_key] = generate_production_report_pdf_bytes(batch_id)
-                        if _pdf_key in st.session_state:
-                            st.download_button(
-                                "⬇️ Download PDF",
-                                data=st.session_state[_pdf_key],
-                                file_name=f"production_report_batch_{batch_id}.pdf",
-                                mime="application/pdf",
-                                use_container_width=True,
-                                key=f"dl_pdf_any_{batch_id}",
-                            )
-
-elif page == "Calendar":
-    st.title("📅 Production Calendar")
-    
-    tab_calendar, tab_events, tab_tasks = st.tabs([
-        "📅 Calendar View",
-        "📋 Events List",
-        "✅ Task Manager"
-    ])
-    
-    with tab_calendar:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📅 Interactive Calendar")
-        
-        # Seletor de mês/ano
-        today = datetime.now()
-        col_cal1, col_cal2 = st.columns(2)
-        with col_cal1:
-            cal_month = st.selectbox("Month", range(1, 13), index=today.month-1, 
-                                   format_func=lambda x: calendar.month_name[x], key="cal_month")
-        with col_cal2:
-            cal_year = st.selectbox("Year", range(today.year-1, today.year+2), index=1, key="cal_year")
-        # Hover-only calendar (no click selection)
-        
-        # Criar calendário
-        cal = calendar.monthcalendar(cal_year, cal_month)
-        
-        # Cabeçalho
-        days_header = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        cols = st.columns(7)
-        for i, day in enumerate(days_header):
-            cols[i].write(f"**{day}**")
-        
-        # Dias com eventos
-        for week in cal:
-            cols = st.columns(7)
-            for i, day in enumerate(week):
-                if day == 0:
-                    cols[i].write("")
-                else:
-                    current_date = date(cal_year, cal_month, day)
-                    is_today = (current_date == today.date())
-                    
-                    day_class = "calendar-day today" if is_today else "calendar-day"
-                    
-                    with cols[i].container():
-                        # Build a single HTML cell so events render INSIDE the day box
-                        event_badges = []
-
-                        # Calendar events
-                        calendar_events = pd.DataFrame()
-                        events_df = data.get("calendar_events", pd.DataFrame())
-                        if not events_df.empty:
-                            events_df = events_df.copy()
-                            if "start_date" in events_df.columns:
-                                events_df["start_date"] = pd.to_datetime(events_df["start_date"]).dt.date
-                                calendar_events = events_df[events_df["start_date"] == current_date]
-                        for _, event in calendar_events.iterrows():
-                            event_color = {
-                                "Brewing": "#4caf50",
-                                "Transfer": "#2196f3",
-                                "Packaging": "#ff9800",
-                                "Cleaning": "#f59e0b",
-                                "Maintenance": "#ef4444",
-                                "Meeting": "#9c27b0",
-                                "Other": "#757575",
-                            }.get(event.get("event_type", "Other"), "#757575")
-
-                            full_title = str(event.get("title", "Event") or "Event")
-                            short_title = full_title
-                            if len(short_title) > 21:
-                                short_title = short_title[:18] + "..."
-
-                            ev_type = str(event.get("event_type", "") or "")
-                            equipment = str(event.get("equipment", "") or "")
-                            notes = str(event.get("notes", "") or "").strip()
-                            if len(notes) > 260:
-                                notes = notes[:260] + "..."
-
-                            tooltip_parts = [f"<div class='tt-title'>{html.escape(full_title)}</div>"]
-                            meta = " • ".join([p for p in [ev_type, current_date.strftime('%Y-%m-%d')] if p])
-                            if meta:
-                                tooltip_parts.append(f"<div class='tt-meta'>{html.escape(meta)}</div>")
-                            if equipment:
-                                tooltip_parts.append(f"<div class='tt-line'><b>Equipment:</b> {html.escape(equipment)}</div>")
-                            if notes:
-                                tooltip_parts.append(f"<div class='tt-line'>{html.escape(notes)}</div>")
-                            tooltip_html = "".join(tooltip_parts)
-
-                            event_badges.append(
-                                f"<div class='calendar-event' style='background-color:{event_color};'>"
-                                f"{html.escape(short_title)}"
-                                f"<div class='event-tooltip'>{tooltip_html}</div>"
-                                f"</div>"
-                            )
-
-                        # Production orders
-                        orders_df = data.get("production_orders", pd.DataFrame())
-                        production_events = pd.DataFrame()
-                        if not orders_df.empty:
-                            orders_df = orders_df.copy()
-                            if "start_date" in orders_df.columns:
-                                orders_df["start_date"] = pd.to_datetime(orders_df["start_date"]).dt.date
-                                production_events = orders_df[orders_df["start_date"] == current_date]
-
-                        for _, order in production_events.iterrows():
-                            oid = order.get("id_order", "")
-                            if oid != "":
-                                event_badges.append(
-    f"<div class='calendar-event' style='background-color:#9c27b0;'>"
-    f"Order #{oid}"
-    f"<div class='event-tooltip'>"
-    f"<div class='tt-title'>Production Order #{oid}</div>"
-    f"<div class='tt-meta'>{current_date.strftime('%Y-%m-%d')}</div>"
-    f"</div>"
-    f"</div>"
-)
-
-                        badges_html = "".join(event_badges)
-                        cell_html = f"""
-                          <div class="{day_class}">
-                            <div style=\"font-weight:600; margin-bottom:4px;\">{day}</div>
-                            {badges_html}
-                          </div>
-                        """
-                        st.markdown(cell_html, unsafe_allow_html=True)
-
-
-        # Legenda
-        st.markdown("---")
-        st.subheader("🎨 Legend")
-        
-        col_leg1, col_leg2, col_leg3 = st.columns(3)
-        with col_leg1:
-            st.markdown('<div class="calendar-event" style="background-color: #4caf50;">Brewing</div>', unsafe_allow_html=True)
-            st.markdown('<div class="calendar-event" style="background-color: #2196f3;">Transfer</div>', unsafe_allow_html=True)
-        with col_leg2:
-            st.markdown('<div class="calendar-event" style="background-color: #ff9800;">Packaging</div>', unsafe_allow_html=True)
-            st.markdown('<div class="calendar-event" style="background-color: #f59e0b;">Cleaning</div>', unsafe_allow_html=True)
-        with col_leg3:
-            st.markdown('<div class="calendar-event" style="background-color: #ef4444;">Maintenance</div>', unsafe_allow_html=True)
-            st.markdown('<div class="calendar-event" style="background-color: #9c27b0;">Production Order</div>', unsafe_allow_html=True)
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_events:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("📋 Events Management")
-        
-        # Add novo evento
-        with st.expander("➕ Add New Event", expanded=False):
-            col_e1, col_e2 = st.columns(2)
-            with col_e1:
-                event_title = st.text_input("Event Title", key="new_event_title")
-                event_type = st.selectbox("Event Type", ["Brewing", "Transfer", "Packaging", "Cleaning", "Maintenance", "Meeting", "Other"], key="new_event_type")
-                event_date = st.date_input("Event Date", datetime.now().date(), key="new_event_date")
-                repeat_mode = st.radio(
-                    "Repeat",
-                    ["No repeat", "Daily", "Weekly", "Monthly"],
-                    horizontal=True,
-                    key="new_event_repeat_mode"
-                )
-                if repeat_mode != "No repeat":
-                    # Sensible default horizon: 30 days (daily) / 12 weeks (weekly) / 6 months (monthly)
-                    if repeat_mode == "Daily":
-                        default_until = event_date + timedelta(days=30)
-                    elif repeat_mode == "Weekly":
-                        default_until = event_date + timedelta(weeks=12)
-                    else:
-                        default_until = (pd.Timestamp(event_date) + pd.DateOffset(months=6)).date()
-                    repeat_until = st.date_input("Repeat until", default_until, key="new_event_repeat_until")
-                else:
-                    repeat_until = event_date
-            
-            with col_e2:
-                equipment_df = data.get("equipment", pd.DataFrame())
-                if not equipment_df.empty:
-                    equipment_options = equipment_df["name"].tolist()
-                    equipment = st.multiselect("Equipment", equipment_options, key="new_event_equipment")
-                else:
-                    equipment = st.text_input("Equipment", key="new_event_eq_text")
-                
-                orders_df = data.get("production_orders", pd.DataFrame())
-                if not orders_df.empty:
-                    order_options = orders_df["id_order"].tolist()
-                    batch_id = st.selectbox("Related Production Order", ["None"] + [f"Order #{oid}" for oid in order_options], key="new_event_batch")
-                else:
-                    batch_id = st.text_input("Batch ID", key="new_event_batch_text")
-            
-            event_notes = st.text_area("Notes", key="new_event_notes")
-            if st.button("Add Event", key="add_event_btn"):
-                if event_title:
-                    # Build the list of occurrence dates
-                    dates_to_create = [event_date]
-
-                    if repeat_mode != "No repeat":
-                        # Guardrails to avoid accidental huge inserts
-                        max_occurrences = 400
-                        occ_count = 1
-                        cur = event_date
-
-                        # Normalize repeat_until
-                        try:
-                            if repeat_until < event_date:
-                                repeat_until = event_date
-                        except Exception:
-                            repeat_until = event_date
-
-                        while occ_count < max_occurrences:
-                            if repeat_mode == "Daily":
-                                cur = cur + timedelta(days=1)
-                            elif repeat_mode == "Weekly":
-                                cur = cur + timedelta(weeks=1)
-                            else:
-                                cur = (pd.Timestamp(cur) + pd.DateOffset(months=1)).date()
-
-                            if cur > repeat_until:
-                                break
-
-                            dates_to_create.append(cur)
-                            occ_count += 1
-
-                        if occ_count >= max_occurrences:
-                            st.warning("Repeat series capped at 400 occurrences.")
-
-                    # Insert occurrences
-                    created = 0
-                    for d in dates_to_create:
-                        new_event = {
-                            "title": event_title,
-                            "event_type": event_type,
-                            "start_date": d,
-                            "end_date": d,
-                            "equipment": ", ".join(equipment) if isinstance(equipment, list) else equipment,
-                            "batch_id": batch_id if batch_id != "None" else "",
-                            "notes": event_notes,
-                            "created_by": "User",
-                        }
-                        insert_data("calendar_events", new_event)
-                        created += 1
-
-                    data = get_all_data()
-                    if created == 1:
-                        st.success("✅ Event added successfully!")
-                    else:
-                        st.success(f"✅ {created} events added successfully!")
-                    st.rerun()
-                else:
-                    st.error("Event title is required!")
-        
-        # Lista de eventos
-        st.markdown("---")
-        st.subheader("Upcoming Events")
-        
-        events_df = data.get("calendar_events", pd.DataFrame())
-        if not events_df.empty:
-            events_df = events_df.copy()
-            events_df["start_date"] = pd.to_datetime(events_df["start_date"])
-            
-            # Filtrar eventos futuros
-            upcoming_events = events_df[events_df["start_date"] >= pd.Timestamp(datetime.now().date())].sort_values("start_date")
-            
-            if len(upcoming_events) > 0:
-                for _, event in upcoming_events.iterrows():
-                    col_ev1, col_ev2, col_ev3 = st.columns([3, 2, 1])
-                    
-                    with col_ev1:
-                        st.write(f"**{event['title']}**")
-                        if event["notes"]:
-                            st.caption(event["notes"][:100] + "..." if len(event["notes"]) > 100 else event["notes"])
-                        
-                        if event["equipment"]:
-                            st.caption(f"Equipment: {event['equipment']}")
-                    
-                    with col_ev2:
-                        event_date = event["start_date"].date()
-                        days_until = (event_date - datetime.now().date()).days
-                        
-                        if days_until == 0:
-                            st.write("**Today**")
-                        elif days_until == 1:
-                            st.write("**Tomorrow**")
-                        else:
-                            st.write(f"In **{days_until} days**")
-                        
-                        st.write(f"_{event['event_type']}_")
-                    
-                    with col_ev3:
-                        col_btn1, col_btn2 = st.columns(2)
-                        with col_btn1:
-                            if st.button("✏️", key=f"edit_ev_{event['id_event']}"):
-                                st.session_state['edit_event'] = event['id_event']
-                        with col_btn2:
-                            if st.button("🗑️", key=f"delete_ev_{event['id_event']}"):
-                                delete_data("calendar_events", "id_event = :id_event", {"id_event": event['id_event']})
-                                data = get_all_data()
-                                st.success("Event deleted!")
-                                st.rerun()
-                    
-                    st.markdown("---")
-            else:
-                st.info("No upcoming events scheduled.")
-        else:
-            st.info("No events in calendar. Add your first event above!")
-        
-        st.markdown("</div>", unsafe_allow_html=True)
-    
-    with tab_tasks:
-        st.markdown("<div class='section-box'>", unsafe_allow_html=True)
-        st.subheader("✅ Task Manager")
-        
-        # Gerenciamento de tarefas
-        st.info("""
-        **Task Management Features:**
-        - Track cleaning schedules
-        - Maintenance reminders
-        - Quality control checks
-        - Team assignments
-        """)
-        
-        # Tarefas de limpeza
-        st.markdown("---")
-        st.subheader("🧹 Cleaning Tasks")
-        
-        equipment_df = data.get("equipment", pd.DataFrame())
-        if not equipment_df.empty:
-            # Filtros para tarefas de limpeza
-            col_clean1, col_clean2 = st.columns(2)
-            with col_clean1:
-                cleaning_status = st.selectbox(
-                    "Cleaning Status",
-                    ["All", "Overdue", "Due Today", "Upcoming", "Completed"],
-                    key="cleaning_status"
-                )
-            with col_clean2:
-                breweries_df = data.get("breweries", pd.DataFrame())
-                if not breweries_df.empty:
-                    cleaning_brewery = st.selectbox(
-                        "Filter by Brewery",
-                        ["All"] + breweries_df["name"].tolist(),
-                        key="cleaning_brewery"
-                    )
-                else:
-                    cleaning_brewery = "All"
-            
-            # Calcular tarefas de limpeza
-            equipment_copy = equipment_df.copy()
-            if "cleaning_due" in equipment_copy.columns:
-                equipment_copy["cleaning_due"] = pd.to_datetime(equipment_copy["cleaning_due"])
-                
-                # Aplicar filtros
-                cleaning_tasks = equipment_copy.copy()
-                
-                if cleaning_brewery != "All":
-                    brewery_name_col = _col(breweries_df, "name", "brewery_name")
-                    brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                    brewery_id = None
-                    if brewery_name_col and brewery_id_col:
-                        m = breweries_df[breweries_df[brewery_name_col].astype(str) == str(cleaning_brewery)]
-                        brewery_id = m[brewery_id_col].iloc[0] if not m.empty else None
-                    cleaning_tasks = cleaning_tasks[cleaning_tasks["brewery_id"] == brewery_id]
-                
-                # Classificar por status
-                today = datetime.now().date()
-                overdue_tasks = cleaning_tasks[cleaning_tasks["cleaning_due"].dt.date < today]
-                due_today = cleaning_tasks[cleaning_tasks["cleaning_due"].dt.date == today]
-                upcoming_tasks = cleaning_tasks[cleaning_tasks["cleaning_due"].dt.date > today]
-                
-                # Selecionar tarefas baseadas no filtro
-                if cleaning_status == "Overdue":
-                    display_tasks = overdue_tasks
-                elif cleaning_status == "Due Today":
-                    display_tasks = due_today
-                elif cleaning_status == "Upcoming":
-                    display_tasks = upcoming_tasks.head(10)  # Limitar a 10 próximas
-                elif cleaning_status == "Completed":
-                    # Para simplificar, assumimos que equipamentos sem data de limpeza estão "limpos"
-                    display_tasks = cleaning_tasks[cleaning_tasks["cleaning_due"].isna()]
-                else:
-                    display_tasks = pd.concat([overdue_tasks, due_today, upcoming_tasks.head(10)])
-                
-                if len(display_tasks) > 0:
-                    for _, eq in display_tasks.iterrows():
-                        col_task1, col_task2, col_task3 = st.columns([3, 2, 1])
-                        
-                        with col_task1:
-                            st.write(f"**{eq['name']}**")
-                            st.write(f"Type: {eq['type']}")
-                            
-                            # Obter nome da cervejaria
-                            brewery_name = ""
-                            brewery_name_col = _col(breweries_df, "name", "brewery_name")
-                            brewery_id_col = _col(breweries_df, "id_brewery", "brewery_id", "id")
-                            if (not breweries_df.empty) and brewery_name_col and brewery_id_col and str(eq.get("brewery_id")) in set(breweries_df[brewery_id_col].astype(str).values):
-                                brewery_name = breweries_df.loc[breweries_df[brewery_id_col].astype(str) == str(eq.get("brewery_id")), brewery_name_col].iloc[0]
-                            st.write(f"Brewery: {brewery_name}")
-                        
-                        with col_task2:
-                            if pd.notna(eq.get("cleaning_due")):
-                                due_date = eq["cleaning_due"].date()
-                                days_diff = (due_date - today).days
-                                
-                                if days_diff < 0:
-                                    st.error(f"**Overdue by {abs(days_diff)} days**")
-                                elif days_diff == 0:
-                                    st.warning("**Due today!**")
-                                elif days_diff <= 3:
-                                    st.warning(f"**Due in {days_diff} days**")
-                                else:
-                                    st.info(f"Due: {due_date}")
-                            
-                            st.write(f"Frequency: {eq.get('cleaning_frequency', 'As needed')}")
-                        
-                        with col_task3:
-                            if st.button("✓ Complete", key=f"complete_{eq['id_equipment']}", use_container_width=True):
-                                # Marcar como limpo (próxima limpeza em 7 dias)
-                                updates = {
-                                    "cleaning_due": today + timedelta(days=7)
-                                }
-                                update_data("equipment", updates, "id_equipment = :id_equipment", {"id_equipment": eq["id_equipment"]})
-                                data = get_all_data()
-                                st.success(f"Cleaning completed for {eq['name']}!")
-                                st.rerun()
-                        
-                        st.markdown("---")
-                else:
-                    st.success("✅ No cleaning tasks found with selected filters!")
-            else:
-                st.info("No cleaning schedule data available for equipment.")
-        else:
-            st.info("No equipment available for cleaning tasks.")
-        
-        # Tarefas de manutenção
-        st.markdown("---")
-        st.subheader("🛠️ Maintenance Tasks")
-        
-        if not equipment_df.empty and "next_maintenance" in equipment_df.columns:
-            equipment_copy = equipment_df.copy()
-            equipment_copy["next_maintenance"] = pd.to_datetime(equipment_copy["next_maintenance"])
-            
-            # Filtrar manutenções próximas (próximos 30 dias)
-            today = datetime.now().date()
-            upcoming_maintenance = equipment_copy[
-                (equipment_copy["next_maintenance"].dt.date >= today) &
-                (equipment_copy["next_maintenance"].dt.date <= today + timedelta(days=30))
-            ].sort_values("next_maintenance")
-            
-            if len(upcoming_maintenance) > 0:
-                for _, eq in upcoming_maintenance.iterrows():
-                    due_date = eq["next_maintenance"].date()
-                    days_until = (due_date - today).days
-                    
-                    col_maint1, col_maint2, col_maint3 = st.columns([3, 2, 1])
-                    
-                    with col_maint1:
-                        st.write(f"**{eq['name']}**")
-                        st.write(f"Type: {eq['type']}")
-                        
-                        # Obter nome da cervejaria
-                        brewery_name = ""
-                        breweries_df = data.get("breweries", pd.DataFrame())
-                        brewery_name_col = _col(breweries_df, 'name', 'brewery_name')
-                        brewery_id_col = _col(breweries_df, 'id_brewery', 'brewery_id', 'id')
-                        if (not breweries_df.empty) and brewery_id_col and brewery_name_col and (eq.get('brewery_id') in set(breweries_df[brewery_id_col].values)):
-                            brewery_name = breweries_df.loc[breweries_df[brewery_id_col] == eq.get('brewery_id'), brewery_name_col].iloc[0]
-                        st.write(f"Brewery: {brewery_name}")
-                    
-                    with col_maint2:
-                        if days_until <= 7:
-                            st.error(f"**Due in {days_until} days**")
-                        elif days_until <= 14:
-                            st.warning(f"**Due in {days_until} days**")
-                        else:
-                            st.info(f"Due: {due_date}")
-                        
-                        if eq.get("notes"):
-                            st.caption(f"Notes: {eq['notes'][:50]}...")
-                    
-                    with col_maint3:
-                        if st.button("✓ Done", key=f"maint_{eq['id_equipment']}", use_container_width=True):
-                            # Marcar manutenção como concluída (próxima em 90 dias)
-                            updates = {
-                                "next_maintenance": today + timedelta(days=90)
-                            }
-                            update_data("equipment", updates, "id_equipment = :id_equipment", {"id_equipment": eq["id_equipment"]})
-                            data = get_all_data()
-                            st.success(f"Maintenance completed for {eq['name']}!")
-                            st.rerun()
-                    
-                    st.markdown("---")
-            else:
-                st.success("✅ No maintenance scheduled for the next 30 days!")
-        else:
-            st.info("No maintenance data available for equipment.")
-        
-        # Criar nova tarefa
-        st.markdown("---")
-        st.subheader("➕ Create New Task")
-        
-        task_type = st.selectbox("Task Type", ["Cleaning", "Maintenance", "Quality Check", "Inventory", "Other"], key="new_task_type")
-        
-        col_task_new1, col_task_new2 = st.columns(2)
-        with col_task_new1:
-            task_title = st.text_input("Task Title", key="new_task_title")
-            
-            if not equipment_df.empty:
-                task_equipment = st.selectbox(
-                    "Related Equipment",
-                    ["None"] + equipment_df["name"].tolist(),
-                    key="new_task_equipment"
-                )
-            else:
-                task_equipment = st.text_input("Related Equipment", key="new_task_eq_text")
-        
-        with col_task_new2:
-            due_date = st.date_input("Due Date", datetime.now().date() + timedelta(days=1), key="new_task_due")
-            priority = st.select_slider("Priority", options=["Low", "Medium", "High"], value="Medium", key="new_task_priority")
-        
-        task_description = st.text_area("Task Description", key="new_task_desc")
-        
-        if st.button("➕ Create Task", type="primary", use_container_width=True, key="create_task_btn"):
-            if task_title:
-                # Em um sistema completo, isso criaria uma entrada em uma tabela de tarefas
-                st.success(f"Task '{task_title}' created successfully!")
-                st.info("In a complete system, this would save to a 'tasks' table in the database.")
-            else:
-                st.error("Task title is required!")
-    
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# -----------------------------
-# RODAPÉ
-# -----------------------------
-st.sidebar.markdown("---")
-st.sidebar.caption("Brewery Manager v2.0 • Multi-user (Postgres/SQLite)")
+                st.error("No user is configured. Set ADMIN_USER and ADMIN_PASSWORD_HASH on the server.")
+        return
+    nav = st.navigation({"Brewing": [PAGES[k] for k in ("dashboard", "production", "recipes", "calendar")], "Stock": [PAGES[k] for k in ("ingredients", "purchases", "products")],
+                         "Business": [PAGES[k] for k in ("orders", "analytics")], "Setup": [PAGES[k] for k in ("equipment", "backup")]}, expanded=True)
+    with st.sidebar:
+        if logo:
+            st.image(logo, width=120)
+        session_box()
+    try:
+        db()
+    except Exception as e:
+        log.exception("database unavailable")
+        st.error("The database is not answering. Check DATABASE_URL, and if you use Neon, check whether the monthly compute limit was reached.", icon=":material/cloud_off:")
+        if is_admin():
+            st.caption(str(getattr(e, "orig", e)).splitlines()[0][:300])
+        st.button("Try again")
+        return
+    nav.run()
+
+
+main()
