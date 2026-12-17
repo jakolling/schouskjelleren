@@ -92,6 +92,7 @@ SCHEMA = {
     "production_events": ("id_prod_event", "batch_id:B event_type:T event_date:Z from_vessel:T to_vessel:T notes:T meta:T created_by:T created_date:Z"),
     "production_consumptions": ("id_consumption", "batch_id:B prod_event_id:B ingredient_id:T ingredient_name:T quantity:F unit:T unit_cost:F total_cost:F lot_number:T meta:T created_date:Z"),
     "production_keg_runs": ("id_keg_run", "batch_id:B prod_event_id:B product_name:T keg_size_l:F keg_count:I beer_volume_l:F packaging_item:T packaging_qty:F warehouse:T estimated_cost:F actual_cost:F composite_id:B composite_name:T units_produced:F output_unit:T notes:T created_date:Z"),
+    "serving_tanks": ("id_serving", "batch_id:B prod_event_id:B vessel:T filled_l:F remaining_l:F dumped_l:F filled_date:D emptied_date:D levels:T notes:T created_by:T created_date:Z"),
     "composite_products": ("id_composite", "name:T sku:T recipe_id:T recipe_name:T output_unit:T beer_liters_per_unit:F manual_unit_price:F price_currency:T kegging_unit_cost:F unit_price_source:T last_unit_price_update:Z notes:T status:T created_date:Z"),
     "composite_product_items": ("id_composite_item", "composite_id:B component_type:T component_name:T quantity:F unit:T notes:T created_date:Z"),
     "composite_inventory": ("id_composite_inventory", "composite_id:B composite_name:T warehouse:T quantity_units:F movement_date:Z reason:T unit_cost:F total_cost:F currency:T sales_order_id:B prod_event_id:B batch_id:B notes:T created_date:Z"),
@@ -803,12 +804,119 @@ def occupied():
     return out
 
 
+def fills(open_only=False):
+    """Enchimentos de tanque de serviço, com o lote de cada um."""
+    f = T("serving_tanks")
+    return f[f["emptied_date"].isna()] if open_only else f
+
+
 def serving():
-    """Lotes encerrados que ainda têm cerveja num tanque de serviço: {tanque: lote}."""
-    b, occ = batches(), occupied()
-    b = b[~b["active"] & (b["current_vessel"] != "") & (b["volume_remaining_l"].fillna(0) > 0) & (b["status"].str.lower() == "completed")]
-    out = {tank_name(r["current_vessel"]): {**r, "volume": r["volume_remaining_l"], "stage_name": "Serving", "also": []} for r in b.to_dict("records")}
-    return {k: v for k, v in out.items() if k not in occ}
+    """Cerveja nos tanques de serviço: {tanque: lote + enchimento}. O lote já pode estar encerrado.
+
+    "fill" é o id em serving_tanks. Fica vazio nos lotes encerrados antes desta tabela existir.
+    """
+    b, out = batches(), {}
+    by = b.set_index("id_batch", drop=False)
+    old = b[~b["active"] & (b["current_vessel"] != "") & (b["volume_remaining_l"].fillna(0) > 0) & (b["status"].str.lower() == "completed")]
+    for r in old.to_dict("records"):
+        out[tank_name(r["current_vessel"])] = {**r, "volume": r["volume_remaining_l"], "filled": r["volume_remaining_l"], "since": as_date(r["finished_date"], today()), "levels": [], "fill": ""}
+    for f in fills(True).to_dict("records"):
+        r = by.loc[f["batch_id"]].to_dict() if f["batch_id"] in by.index else {"id_batch": f["batch_id"], "label": f"#{f['batch_id']}", "recipe_name": "Unknown beer", "recipe_id": "", "active": False}
+        out[tank_name(f["vessel"])] = {**r, "volume": num(f["remaining_l"]), "filled": num(f["filled_l"]), "since": as_date(f["filled_date"], today()), "levels": meta(f["levels"]).get("levels", []), "fill": f["id_serving"]}
+    occ = occupied()
+    return {k: {**v, "stage_name": "Serving", "also": []} for k, v in out.items() if k not in occ}
+
+
+def holding():
+    """Todo tanque que tem cerveja, em produção ou em serviço."""
+    return {**serving(), **occupied()}
+
+
+def runs_out(x):
+    """Dia em que o tanque de serviço deve acabar, pelo ritmo das medições. None sem medição."""
+    if not x["levels"]:
+        return None
+    d, left = as_date(x["levels"][-1][0]), x["volume"]
+    used, n = x["filled"] - left, (d - x["since"]).days if d else 0
+    return d + timedelta(days=min(int(left / (used / n)), 3650)) if used > 0 and n > 0 else None
+
+
+def tank_liters(cap):
+    """Capacidade em litros. Valores pequenos foram cadastrados em hL."""
+    cap = num(cap)
+    return cap * 100 if 0 < cap <= 60 else cap
+
+
+def record_serving(b, day_, into, loss, finish, notes):
+    """Passa cerveja do lote para um ou mais tanques de serviço e, se for o fim, encerra o lote.
+
+    into: {tanque: litros}. O relatório de produção já sai completo, e o tanque de serviço segue ocupado.
+    """
+    into = {v: q for v, q in into.items() if q > 0}
+    if not into:
+        raise UserError("Choose a serving tank and enter how many liters go into it.")
+    with tx() as t:
+        b = fresh_batch(t, b)
+        src, rem = b["current_vessel"], b["volume"]
+        out = sum(into.values())
+        if out + loss > rem + 1e-6:
+            raise UserError(f"The batch has {fmt(rem)} L, but this uses {fmt(out + loss)} L.")
+        left = rem - out - loss
+        if finish:
+            loss, left = loss + left, 0.0
+        for v in into:
+            if tank_name(v) == tank_name(src):
+                if not finish and left > 1e-6:
+                    raise UserError(f"To serve from {v}, the whole batch has to finish. Move the rest to another tank first.")
+            else:
+                claim_vessel(t, v, b["id_batch"])
+        done = finish or left <= 1e-6
+        ev = log_event(t, b, "Serving", day_, {"loss_l": loss, "serving": into, "finished": done}, to=", ".join(into), notes=notes)
+        t.insert_many("serving_tanks", [{"batch_id": b["id_batch"], "prod_event_id": ev, "vessel": v, "filled_l": q, "remaining_l": q, "filled_date": day_, "notes": notes, "created_by": t.user} for v, q in into.items()])
+        d = {"loss_l": num(b["loss_l"]) + loss, "volume_remaining_l": max(left, 0)}
+        if done:
+            d.update(finished_date=day_, status="Completed", stage="Completed", current_vessel="")
+        t.update("production_batches", b["id_batch"], d)
+        for v in into:
+            mark_in_use(t, v)
+        if done and src and tank_name(src) not in {tank_name(v) for v in into}:
+            vacate(t, src, day_)
+    return done
+
+
+def serving_row(t, x, vessel):
+    """O enchimento atual do tanque, travado. Lotes da versão antiga ganham o seu registro aqui."""
+    if not x["fill"]:
+        i = t.insert("serving_tanks", {"batch_id": x["id_batch"], "vessel": vessel, "filled_l": x["volume"], "remaining_l": x["volume"], "filled_date": x["since"], "created_by": t.user})
+        t.update("production_batches", x["id_batch"], {"current_vessel": "", "volume_remaining_l": 0})
+        return i, t.get("serving_tanks", i)
+    r = t.get("serving_tanks", x["fill"])
+    if not pd.isna(pd.to_datetime(r.get("emptied_date"), errors="coerce")):
+        raise UserError("This tank was already marked as empty.")
+    return x["fill"], r
+
+
+def set_level(x, vessel, left, day_):
+    """Anota quantos litros restam no tanque de serviço."""
+    with tx() as t:
+        i, r = serving_row(t, x, vessel)
+        if left > num(r["filled_l"]) + 1e-6:
+            raise UserError(f"Only {fmt(r['filled_l'])} L went into {vessel}.")
+        lv = [p for p in meta(r.get("levels")).get("levels", []) if p[0] != f"{day_:%Y-%m-%d}"] + [[f"{day_:%Y-%m-%d}", left]]
+        lv.sort()
+        if as_date(lv[0][0]) < as_date(r["filled_date"], day_):
+            raise UserError("The date is before the tank was filled.")
+        t.update("serving_tanks", i, {"remaining_l": lv[-1][1], "levels": json.dumps({"levels": lv})})
+
+
+def empty_serving(x, vessel, dumped, day_):
+    """O tanque acabou: sai de uso e entra na fila de limpeza."""
+    with tx() as t:
+        i, r = serving_row(t, x, vessel)
+        if dumped > num(r["filled_l"]) + 1e-6:
+            raise UserError(f"Only {fmt(r['filled_l'])} L went into {vessel}.")
+        t.update("serving_tanks", i, {"remaining_l": 0, "dumped_l": dumped, "emptied_date": day_})
+        vacate(t, vessel, day_)
 
 
 def misplaced():
@@ -1011,10 +1119,23 @@ def shift_end(b, day_):
     return {"planned_end": as_date(day_) + (e - p)} if p and e else {}
 
 
+def is_serving(vessel):
+    eq = T("equipment")
+    return eq.loc[eq["name"] == tank_name(vessel), "type"].str.contains("serv", case=False).any()
+
+
+def blocked():
+    """Tanques que não podem receber cerveja agora."""
+    return {k: v for k, v in holding().items() if v["active"] or v["fill"] or is_serving(k)}
+
+
 def claim_vessel(t, vessel, bid):
     q = "SELECT batch_code FROM production_batches WHERE REPLACE(LOWER(current_vessel), ' ', '') = REPLACE(LOWER(:v), ' ', '') AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled', 'canceled', 'done', 'finished') AND "
     if t.rows(q + t.db.pk["production_batches"] + " <> :b", v=vessel, b=t.db.key("production_batches", bid)):
         raise UserError(f"{vessel} is already in use by another batch.")
+    held = serving().get(tank_name(vessel))
+    if t.rows("SELECT 1 FROM serving_tanks WHERE emptied_date IS NULL AND REPLACE(LOWER(vessel), ' ', '') = REPLACE(LOWER(:v), ' ', '')", v=vessel) or (held and not held["fill"] and is_serving(vessel) and held["id_batch"] != sid(bid)):
+        raise UserError(f"{vessel} still holds {held['recipe_name'] if held else 'beer'}. Mark it as empty in Production, Serving.")
 
 
 def mark_in_use(t, vessel):
@@ -1095,10 +1216,10 @@ def record_kegging(b, day, product, units, warehouse, notes):
     return p
 
 
-FINISH = {"loss": "Write it off as loss", "serve": "Move it to a serving tank", "keep": "Keep it in the tank, only record a loss"}
+FINISH = {"loss": "Write it off as loss", "keep": "Keep it in the tank, only record a loss"}
 
 
-def record_finish(b, day, mode, loss, serving, notes):
+def record_finish(b, day, mode, loss, notes):
     with tx() as t:
         b = fresh_batch(t, b)
         rem = b["volume"]
@@ -1111,15 +1232,10 @@ def record_finish(b, day, mode, loss, serving, notes):
             log_event(t, b, "Loss", day, {"loss_l": loss}, notes=notes)
             t.update("production_batches", b["id_batch"], {"loss_l": num(b["loss_l"]) + loss, "volume_remaining_l": rem - loss})
             return
-        if mode == "serve":
-            if not serving:
-                raise UserError("Choose the serving tank.")
-            claim_vessel(t, serving, b["id_batch"])
-        log_event(t, b, "Finish Batch", day, {"loss_l": loss, "remaining_action": mode, "serving_l": rem - loss if mode == "serve" else 0}, to=serving if mode == "serve" else "", notes=notes)
+        log_event(t, b, "Finish Batch", day, {"loss_l": loss, "remaining_action": mode}, to="", notes=notes)
         t.update("production_batches", b["id_batch"], {"loss_l": num(b["loss_l"]) + loss, "volume_remaining_l": rem - loss, "finished_date": day, "status": "Completed", "stage": "Completed",
-                                                       "current_vessel": serving if mode == "serve" else ""})
-        if b["current_vessel"] != serving:
-            vacate(t, b["current_vessel"], day)
+                                                       "current_vessel": ""})
+        vacate(t, b["current_vessel"], day)
 
 
 def undo_info(bid):
@@ -1144,6 +1260,14 @@ def undo_last(b):
         t.get("production_batches", b["id_batch"])
         if not t.rows(f"SELECT 1 FROM production_events WHERE {t.db.pk['production_events']} = :e", e=int(eid)):
             raise UserError("This action was already undone.")
+        if kind == "Serving":
+            for r in t.rows("SELECT vessel, filled_l, remaining_l, emptied_date FROM serving_tanks WHERE prod_event_id = :e", e=int(eid)):
+                if r["emptied_date"] is not None or num(r["remaining_l"]) < num(r["filled_l"]) - 1e-6:
+                    raise UserError(f"Beer was already served from {r['vessel']}, so this can't be undone.")
+                eq = T("equipment")
+                for i in eq.loc[eq["name"] == tank_name(r["vessel"]), "id_equipment"]:
+                    t.update("equipment", i, {"status": "Empty"})
+            t.delete_where("serving_tanks", "prod_event_id", eid)
         if prev.get("current_vessel"):
             claim_vessel(t, prev["current_vessel"], b["id_batch"])
         if kind == "Kegging":
@@ -1216,15 +1340,26 @@ def schedule():
     return out
 
 
+def serving_plan():
+    """Tanques de serviço na agenda: ocupados até o dia em que devem acabar."""
+    out = []
+    for v, x in serving().items():
+        if not x["fill"] and not is_serving(v):
+            continue
+        end = runs_out(x)
+        out.append({"id": f"s{x['fill'] or x['id_batch']}", "name": x["recipe_name"], "label": x["label"], "recipe_id": x["recipe_id"], "vessel": v, "start": x["since"], "end": max(end or today(), today()) + timedelta(days=1), "due": end or today(), "planned": False, "late": False, "volume": x["volume"], "serving": True})
+    return out
+
+
 def clashes(plan=None):
     """Pares de lotes que querem o mesmo tanque ao mesmo tempo."""
-    p = sorted((x for x in (plan or schedule()) if x["vessel"]), key=lambda x: (x["vessel"], x["start"]))
+    p = sorted((x for x in (plan or schedule() + serving_plan()) if x["vessel"]), key=lambda x: (x["vessel"], x["start"]))
     return [(a, b) for i, a in enumerate(p) for b in p[i + 1:] if a["vessel"] == b["vessel"] and b["start"] < a["end"] and a["start"] < b["end"]]
 
 
 def free_tanks(vol, start, days, skip=None):
     """Fermentadores onde o lote cabe, com o primeiro dia livre a partir de start: [(dia, tanque, capacidade)]."""
-    plan, out = [x for x in schedule() if x["id"] != skip], []
+    plan, out = [x for x in schedule() + serving_plan() if x["id"] != skip], []
     tk = tanks()
     fv = tk[tk["type"].str.contains("ferment|unitank", case=False, regex=True)]
     for e in (fv if len(fv) else tk).to_dict("records"):
@@ -1330,7 +1465,7 @@ def attention():
     for r in misplaced():
         out.append((True, f"{r['label']} was brewed, but " + ("is not in any tank." if not r["current_vessel"] else "the brew was saved only halfway."), "production", {"prod_sec": "Batches", "batch_sel": r["id_batch"]}))
     plan = schedule()
-    for a, b in clashes(plan):
+    for a, b in clashes(plan + serving_plan()):
         out.append((True, f"{a['name']} and {b['name']} both need {a['vessel']} from {b['start']:%d %b}.", "planning", {"pl_sec": "Tank plan", "pl_sel": (b if b["planned"] else a)["id"]}))
     missing = materials_plan(30)[2]
     for x in plan:
@@ -1341,6 +1476,10 @@ def attention():
             out.append((False, f"{x['name']} on {x['start']:%d %b} has no tank chosen.", "planning", {"pl_sec": "Tank plan", "pl_sel": x["id"]}))
         if x["late"]:
             out.append((False, f"{x['name']} should have left {x['vessel'] or 'the tank'} on {x['due']:%d %b}.", "production", {"prod_sec": "Batches", "batch_sel": x["id"]}))
+    for v, x in serving().items():
+        e = runs_out(x)
+        if e and (e - t0).days <= 3:
+            out.append((False, f"{x['recipe_name']} in {v} runs out about {e:%d %b}.", "production", {"prod_sec": "Serving", "sv_sel": v}))
     fg = T("recipes").set_index("id_recipe")["fg"].to_dict()
     for r in batches().query("active and stage == 'Fermenting'").to_dict("records"):
         rd = readings(r["id_batch"])
@@ -1418,11 +1557,15 @@ def lot_users(name, lot):
 
 
 def mass_balance(b):
-    """Litros do lote: (brassado, envasado, perda, no tanque, sem explicação)."""
+    """Litros do lote: (brassado, envasado, para serviço, perda, no tanque, sem explicação)."""
     kg = T("production_keg_runs")
     keg = float(kg.loc[kg["batch_id"] == b["id_batch"], "beer_volume_l"].fillna(0).sum())
-    out = num(b["brewed_volume_l"]), keg, num(b["loss_l"]), num(b["volume"])
-    return (*out, out[0] - out[1] - out[2] - out[3])
+    f = fills()
+    serve = float(f.loc[f["batch_id"] == b["id_batch"], "filled_l"].fillna(0).sum())
+    if not serve and not b["active"] and b["status"].lower() == "completed" and b["current_vessel"]:
+        serve = num(b["volume_remaining_l"])  # encerrado pela versão antiga
+    out = num(b["brewed_volume_l"]), keg, serve, num(b["loss_l"]), num(b["volume"])
+    return (*out, out[0] - sum(out[1:]))
 
 
 def margins(d0, d1):
@@ -1747,6 +1890,15 @@ def batch_pdf(bid):
         out.append(table(["Ingredient", "Qty", "Unit", f"Cost ({CUR})"], [[r["ingredient_name"], fmt(r["quantity"], 2), r["unit"], fmt(r["total_cost"], 2)] for r in cons.to_dict("records")], [6, 2, 1.5, 2], nums=(1, 3), total=["Total", "", "", fmt(cons["total_cost"].sum(), 2)]) if len(cons) else p("No materials logged.", "g"))
         out.append(p("Kegging", "h"))
         out.append(table(["Product", "Units", "Beer (L)", "Warehouse", f"Cost ({CUR})"], [[r["composite_name"], fmt(r["units_produced"]), fmt(r["beer_volume_l"]), r["warehouse"], fmt(r["actual_cost"], 2)] for r in keg.to_dict("records")], [5, 1.2, 1.5, 2.5, 2], nums=(1, 2, 4)) if len(keg) else p("No kegging logged.", "g"))
+        f = fills()
+        f = f[f["batch_id"] == bid]
+        old = [(v, x) for v, x in serving().items() if x["id_batch"] == bid and not x["fill"]]
+        rows = [[r["vessel"], day(r["filled_date"]), fmt(r["filled_l"]), day(r["emptied_date"]) or f"In service, {fmt(r['remaining_l'])} L left"] for r in f.to_dict("records")] + [[v, day(x["since"]), fmt(x["filled"]), "In service"] for v, x in old]
+        out.append(p("Serving tanks", "h"))
+        out.append(table(["Tank", "Filled on", "Beer (L)", "Emptied on"], rows, [4, 2.5, 1.8, 4], nums=(2,)) if rows else p("No beer sent to serving tanks.", "g"))
+        br, kl, sv, loss, left, gap = mass_balance(b)
+        out.append(p("Volume balance", "h"))
+        out.append(table(["", "Liters", "Share of brewed"], [[n, fmt(v), f"{v / br * 100:.1f} %" if br else ""] for n, v in (("Brewed", br), ("Packaged", kl), ("Serving tanks", sv), ("Recorded loss", loss), ("Still in production tank", left), ("Not accounted for", gap))], [5, 2, 3], nums=(1, 2)))
         return out
     return _pdf(f"Production report, batch #{bid}", f"Generated {now():%Y-%m-%d %H:%M}", build, confidential=True)
 
@@ -2059,7 +2211,7 @@ def tanks():
 
 def tank_board(df=None):
     """Cada tanque desenhado com o volume real e a cor da cerveja (EBC da receita)."""
-    occ = {**serving(), **occupied()}
+    occ = holding()
     if df is None:
         eq, df = T("equipment"), tanks()
         extra = eq[eq["name"].isin(occ) & ~eq["name"].isin(df["name"])]  # cerveja em algo que não é do tipo tanque
@@ -2076,7 +2228,7 @@ def tank_board(df=None):
             pct = vol / cap if cap > 0 else 0.6
             d0 = brew.get(b["id_batch"])
             days = f"day {(today() - d0.date()).days}" if d0 is not None and not pd.isna(d0) else ""
-            info = (f"<div class='be'>{esc(b['recipe_name'])}</div><div class='mu'>{fmt(vol)}" + (f" of {fmt(cap)}" if cap > 0 else "") + f" L</div><div class='mu'>{esc(b['stage_name'])}{', ' + days if days else ''}</div>")
+            info = (f"<div class='be'>{esc(b['recipe_name'])}</div><div class='mu'>{fmt(vol)}" + (f" of {fmt(cap)}" if cap > 0 else "") + f" L</div><div class='mu'>{esc(b['stage_name'])}{', since ' + format(b['since'], '%d %b') if 'since' in b else ', ' + days if days else ''}</div>")
             if b["also"]:
                 info += f"<div class='wa'>Also assigned here: {esc('; '.join(b['also']))}</div>"
             if r["type"] == "Not in Equipment":
@@ -2178,16 +2330,20 @@ def agenda_items(d0, d1):
 
 
 def page_dashboard():
-    need("production_batches", "production_events", "equipment", "recipes")
+    need("production_batches", "production_events", "equipment", "recipes", "serving_tanks")
     title("Cellar")
     tank_board()
     b = batches()
     live = b[b["active"] & (b["current_vessel"] != "")]
-    if len(live):
+    sv = serving()
+    if len(live) or sv:
         with st.container(horizontal=True):
             for r in live.to_dict("records"):
                 if st.button(f"Open {r['current_vessel']}", key=f"dash_{r['id_batch']}", help=r["label"]):
                     go_batch(r["id_batch"])
+            for v, x in sv.items():
+                if st.button(f"Open {v}", key=f"dash_s_{v}", help=f"{x['label']}, in service"):
+                    goto("production", {"prod_sec": "Serving", "sv_sel": v})
     for r in misplaced():  # só aparece se uma cerveja brassada ficou sem tanque
         with st.container(horizontal=True, vertical_alignment="center"):
             st.warning(f"{r['label']} was brewed, but " + ("is not in any tank." if not r["current_vessel"] else "the brew was saved only halfway."), icon=":material/warning:", width="stretch")
@@ -2243,13 +2399,15 @@ STAGES = ["Planned", "Fermenting", "Conditioning", "Kegging", "Ready to Finish",
 
 
 def page_production():
-    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "recipes", "recipe_items", "ingredients", "equipment", "breweries", "composite_products", "composite_product_items", "deposits", "composite_inventory", "purchase_orders", "purchase_order_items", "purchases", "calendar_events")
+    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "recipes", "recipe_items", "ingredients", "equipment", "breweries", "composite_products", "composite_product_items", "deposits", "composite_inventory", "purchase_orders", "purchase_order_items", "purchases", "calendar_events", "serving_tanks")
     title("Production")
-    sec = sections("prod_sec", ["Batches", "New batch", "Finished"])
+    sec = sections("prod_sec", ["Batches", "New batch", "Serving", "Finished"])
     if sec == "Batches":
         production_batches()
     elif sec == "New batch":
         new_batch()
+    elif sec == "Serving":
+        serving_sec()
     else:
         finished_batches()
 
@@ -2319,7 +2477,7 @@ def batch_header(r):
         return
     c = st.columns(5)
     c[0].metric("In the tank" if r["active"] else "Left over", f"{fmt(r['volume'])} L", help=f"About {fmt(r['volume'] // 20)} KeyKegs of 20 L")
-    c[1].metric("Vessel", r["current_vessel"] or "None yet")
+    c[1].metric("Vessel", r["current_vessel"] or ("None yet" if r["active"] else "None"))
     c[2].metric("OG", f"{fmt(r['og'], 1)} °P" if num(r["og"]) else "Not set")
     c[3].metric("Last gravity", f"{fmt(g.iloc[-1], 1)} °P" if len(g) else "No reading", help=f"Read on {day(rd.loc[g.index[-1], 'event_date'])}" if len(g) else None)
     c[4].metric("ABV now", f"{fmt(abv(r['og'], g.iloc[-1]), 1)} %" if len(g) and num(r["og"]) else "Unknown", help="Balling formula, from OG and the last gravity reading")
@@ -2345,6 +2503,11 @@ def batch_overview(r, pdf_open=True):
         if len(kg):
             h("Kegging")
             table(kg, {"composite_name": ("Product", "t"), "units_produced": ("Units", "n0"), "beer_volume_l": ("Beer, L", "n0"), "warehouse": ("Warehouse", "t"), "actual_cost": (f"Cost, {CUR}", "n0")})
+        f = fills()
+        f = f[f["batch_id"] == bid]
+        if len(f):
+            h("Serving tanks")
+            table(f, {"vessel": ("Tank", "t"), "filled_date": ("Filled on", "date"), "filled_l": ("Filled, L", "n0"), "remaining_l": ("Left, L", "n0"), "emptied_date": ("Emptied on", "date")})
     with b:
         h("Materials")
         cs = T("production_consumptions")
@@ -2357,7 +2520,8 @@ def batch_overview(r, pdf_open=True):
         if r["notes"]:
             h("Notes")
             st.text(r["notes"])
-        pdf_button(bid)
+        if pdf_open:
+            pdf_button(bid)
 
 
 def pdf_button(bid):
@@ -2371,7 +2535,7 @@ def pdf_button(bid):
 
 def vessel_options(r, vol, kinds=r"."):
     """Tanques livres onde o volume cabe. {nome: rótulo}."""
-    occ, out = occupied(), {}
+    occ, out = blocked(), {}
     for e in tanks().to_dict("records"):
         if e["name"] in occ or not re.search(kinds, e["type"], re.I) or not capacity_ok(e["capacity_liters"], vol) or e["status"] in {"Maintenance", "Out of Service"}:
             continue
@@ -2379,7 +2543,7 @@ def vessel_options(r, vol, kinds=r"."):
     return out
 
 
-ACTIONS = ["Brew", "Reading", "Dry Hop", "Add Adjunct", "Conditioning", "Transfer", "Kegging", "Finish Batch"]
+ACTIONS = ["Brew", "Reading", "Dry Hop", "Add Adjunct", "Conditioning", "Transfer", "Kegging", "Serving", "Finish Batch"]
 
 
 def batch_action(r):
@@ -2388,7 +2552,7 @@ def batch_action(r):
     if not brewed:
         kinds = ["Brew"]
     kind = st.pills("Action", kinds, default=kinds[0], key=f"act_{r['id_batch']}_{brewed}", required=True)
-    {"Brew": form_brew, "Reading": form_reading, "Dry Hop": form_addition, "Add Adjunct": form_addition, "Conditioning": form_conditioning, "Transfer": form_transfer, "Kegging": form_kegging, "Finish Batch": form_finish}[kind](r, kind)
+    {"Brew": form_brew, "Reading": form_reading, "Dry Hop": form_addition, "Add Adjunct": form_addition, "Conditioning": form_conditioning, "Transfer": form_transfer, "Kegging": form_kegging, "Serving": form_serving, "Finish Batch": form_finish}[kind](r, kind)
 
 
 @st.fragment
@@ -2556,23 +2720,98 @@ def form_kegging(r, kind):
 
 
 @st.fragment
+def form_serving(r, kind):
+    """Enche tanques de serviço. O lote termina aqui, e o tanque continua ocupado."""
+    bid, rem, cur = r["id_batch"], r["volume"], tank_name(r["current_vessel"])
+    if rem <= 0:
+        st.info("There is no beer left in this batch.")
+        return
+    cap = {e["name"]: tank_liters(e["capacity_liters"]) for e in tanks().to_dict("records")}
+    free = [v for v in vessel_options(r, 0)]
+    opts = sorted(dict.fromkeys([*([cur] if cur else []), *free]), key=lambda v: (not is_serving(v), v != cur))
+    if not any(is_serving(v) for v in opts):
+        st.warning("No serving tank is free. Mark one as empty in Serving, or add one in Equipment with the type Serving Tank.")
+    start = [cur] if cur and is_serving(cur) else [v for v in opts if is_serving(v)][:1]
+    c = st.columns([1, 3])
+    d = c[0].date_input("Date", today(), key=f"sd_{bid}")
+    to = c[1].multiselect("Serving tanks", opts, default=start, format_func=lambda v: f"{v}, {fmt(cap.get(v))} L" + (" (it's already here)" if v == cur else ""), key=f"st_{bid}", help="Choose more than one to split the batch")
+    into, left = {}, rem
+    if to:
+        for col, v in zip(st.columns(max(len(to), 4)), to):
+            fit = left if v == cur or not cap.get(v) else min(left, cap[v])
+            into[v] = col.number_input(f"Into {v}, L", min_value=0.0, value=float(max(fit, 0)), step=10.0, key=f"sq_{bid}_{v}_{len(to)}_{rem:g}")
+            left = max(left - into[v], 0)
+            if v != cur and cap.get(v) and into[v] > cap[v] + 1e-6:
+                col.caption(f":red[{v} holds {fmt(cap[v])} L.]")
+    c = st.columns([1, 3])
+    loss = c[0].number_input("Loss, L", min_value=0.0, step=1.0, key=f"sl_{bid}_{rem:g}", help="Beer lost in the transfer")
+    notes = c[1].text_input("Notes", key=f"sn_{bid}_{rem:g}")
+    out = sum(into.values()) + loss
+    rest = rem - out
+    finish = rest <= 1e-6
+    if rest < -1e-6:
+        st.error(f"That is {fmt(-rest)} L more than the batch has ({fmt(rem)} L).")
+    elif finish:
+        st.write("This empties the batch, so it is **finished** and the production report is ready. The serving tank stays in use until you mark it as empty.")
+    else:
+        finish = st.radio(f"{fmt(rest)} L are left over.", [False, True], format_func=lambda x: "Count them as loss and finish the batch" if x else f"They stay in {cur or 'the tank'}, for example to keg", key=f"sr_{bid}")
+    over = any(v != cur and cap.get(v) and q > cap[v] + 1e-6 for v, q in into.items())
+    if st.button("Send to serving and finish the batch" if finish else "Send to serving", type="primary", key=f"sgo_{bid}", disabled=over or rest < -1e-6 or not to):
+        act(lambda: record_serving(r, d, into, loss, finish, notes), lambda done: f"{r['recipe_name']} is in {', '.join(to)}." + (" Batch finished, the report is below." if done else ""), lambda done: st.session_state.update(_goto_fin=bid) if done else None)
+
+
+def serving_sec():
+    """O que está nos tanques de serviço, independente do lote já ter terminado."""
+    sv = serving()
+    if not sv:
+        st.info("No beer in service. In Batches, open a beer and use Add action, Serving.")
+        return
+    rows = []
+    for v, x in sv.items():
+        e = runs_out(x)
+        rows.append({"v": v, "b": x["label"], "d": pd.Timestamp(x["since"]), "f": x["filled"], "r": x["volume"], "m": x["levels"][-1][0] if x["levels"] else "", "e": f"About {e:%d %b}" if e else ""})
+    table(pd.DataFrame(rows), {"v": ("Tank", "t"), "b": ("Batch", "t"), "d": ("Filled on", "date"), "f": ("Filled, L", "n0"), "r": ("Left, L", "n0"), "m": ("Last measured", "t"), "e": ("Runs out", "t")})
+    v = pick("Tank", sv, "sv_sel", lambda k: f"{k}, {sv[k]['recipe_name']}")
+    x = sv[v]
+    k = f"{v}_{x['fill']}_{x['volume']:g}_{len(x['levels'])}"
+    a, b = st.columns(2, gap="large")
+    with a:
+        if not locked("update the tank"):
+            h("How much is left?")
+            c = st.columns([1, 1, 1], vertical_alignment="bottom")
+            d = c[0].date_input("Date", today(), key=f"sv_d_{k}")
+            left = c[1].number_input("Left in the tank, L", min_value=0.0, max_value=float(max(x["filled"], x["volume"])), value=float(x["volume"]), step=10.0, key=f"sv_l_{k}")
+            if c[2].button("Save level", key=f"sv_s_{k}"):
+                act(lambda: set_level(x, v, left, d), f"{v}: {fmt(left)} L left.")
+            st.caption("Optional. With one measurement the app estimates when the tank runs out.")
+            h("Is it empty?")
+            with st.popover("Mark as empty", icon=":material/check:"):
+                st.write(f"{v} leaves service and goes to the cleaning list.")
+                dump = st.number_input("Beer thrown away, L", min_value=0.0, step=1.0, key=f"sv_w_{k}", help="Leave at 0 if it was all served")
+                if st.button("The tank is empty", type="primary", key=f"sv_x_{k}"):
+                    act(lambda: empty_serving(x, v, dump, d), f"{v} is free. It needs cleaning.")
+    with b:
+        h("Production report")
+        st.write(f"**{x['label']}**" + (" is still active, so the report isn't final yet." if x["active"] else f", finished on {day(x['finished_date'])}." if day(x.get("finished_date")) else "."))
+        pdf_button(x["id_batch"])
+        if not x["active"] and st.button("Open the batch", key=f"sv_o_{v}"):
+            st.session_state["_goto_fin"] = x["id_batch"]
+            st.rerun()
+
+
+@st.fragment
 def form_finish(r, kind):
     bid, rem = r["id_batch"], r["volume"]
-    st.write(f"**{fmt(rem)} L** left in {r['current_vessel'] or 'the tank'}.")
+    st.write(f"**{fmt(rem)} L** left in {r['current_vessel'] or 'the tank'}." + (" If this beer goes to the bar, use **Serving** instead." if rem > 0 else ""))
     mode = st.radio("What happens to it?", list(FINISH), format_func=FINISH.get, key=f"fm_{bid}") if rem > 0 else "loss"
-    c = st.columns([1, 1, 1.4, 2])
+    c = st.columns([1, 1, 3])
     d = c[0].date_input("Date", today(), key=f"fd_{bid}")
-    loss, serving = rem, None
+    loss = rem
     if mode != "loss":
         loss = c[1].number_input("Loss, L", min_value=0.0, max_value=float(rem), step=1.0, key=f"fl_{bid}_{rem:g}")
-    if mode == "serve":
-        free = vessel_options(r, rem - loss, "serv") or vessel_options(r, rem - loss)
-        if r["current_vessel"]:
-            free = {**free, r["current_vessel"]: f"{r['current_vessel']} (serve from this tank)"}
-        serving = pick_in(c[2], "Serving tank", free, f"fs_{bid}", free.get)
-    notes = c[3].text_input("Notes", key=f"fn_{bid}_{rem:g}")
+    notes = c[2].text_input("Notes", key=f"fn_{bid}_{rem:g}")
     if st.button("Record loss" if mode == "keep" else "Finish batch", type="primary", key=f"fgo_{bid}"):
-        act(lambda: record_finish(r, d, mode, loss, serving, notes), "Loss recorded. The batch stays active." if mode == "keep" else f"Batch #{bid} finished.")
+        act(lambda: record_finish(r, d, mode, loss, notes), "Loss recorded. The batch stays active." if mode == "keep" else f"Batch #{bid} finished.", lambda _: st.session_state.update(_goto_fin=bid) if mode == "loss" else None)
 
 
 def batch_readings(r):
@@ -2745,8 +2984,17 @@ def finished_batches():
     if len(b):
         by = {r["id_batch"]: r for r in b.to_dict("records")}
         i = pick("Open batch", by, "fin_sel", lambda i: by[i]["label"])
-        batch_header(by[i])
-        batch_overview(by[i])
+        r = by[i]
+        with st.container(horizontal=True, vertical_alignment="center"):
+            pdf_button(i)
+            u = undo_info(i) if can_write() and r["status"].lower() == "completed" else None
+            if u is not None and confirm("Reopen batch", f"This undoes the last action, {u['event_type'].lower()} on {day(u['event_date'])}, and makes the batch active again.", f"reopen_{i}", "Reopen it", icon=":material/undo:"):
+                act(lambda: undo_last(r), lambda k: f"{r['label']} is active again.", lambda _: st.session_state.update(_goto_batch=i))
+        batch_header(r)
+        here = [v for v, x in serving().items() if x["id_batch"] == i]
+        if here:
+            st.info(f"This beer is being served from {', '.join(here)}.", icon=":material/sports_bar:")
+        batch_overview(r, False)
 
 
 # ---------- Receitas ----------
@@ -3904,7 +4152,7 @@ def cal_care():
     if eq.empty:
         st.info("Add equipment first.")
         return
-    occ = occupied()
+    occ = holding()
 
     def rows(col, limit, verb, fn, empty):
         v = eq[eq[col].notna() & (eq[col] <= pd.Timestamp(today() + timedelta(days=limit)))].sort_values(col)
@@ -3943,20 +4191,22 @@ BR_TYPES = ["Production Brewery", "Pilot System", "Taproom Brewery", "Contract B
 
 
 def page_equipment():
-    need("equipment", "breweries", "production_batches", "recipes", "production_events")
+    need("equipment", "breweries", "production_batches", "recipes", "production_events", "serving_tanks")
     title("Equipment")
     sec = sections("eq_sec", ["Tanks", "Equipment", "Breweries"])
     if sec == "Tanks":
         tank_board()
-        occ = {**serving(), **occupied()}
+        occ = holding()
         if occ and can_write():
             with st.expander("Release a tank by hand"):
                 st.write("Use this only if a batch is shown in a tank it already left. To move beer, use Transfer in Production.")
                 v = pick("Tank", occ, "rel_v", lambda x: f"{x}, {occ[x]['label']}")
-                if confirm("Release tank", f"Take {occ[v]['label']} out of {v}? An active batch stays active, without a tank.", "rel_x", "Release"):
+                if confirm("Release tank", f"Take {occ[v]['label']} out of {v}? An active batch stays active, without a tank. A serving tank counts as empty.", "rel_x", "Release"):
                     def go_():
+                        if not occ[v]["active"] or occ[v].get("fill"):
+                            return empty_serving(occ[v], v, 0, today())
                         with tx() as t:
-                            t.update("production_batches", occ[v]["id_batch"], {"current_vessel": "", **({} if occ[v]["active"] else {"volume_remaining_l": 0})})
+                            t.update("production_batches", occ[v]["id_batch"], {"current_vessel": ""})
                             vacate(t, v, today())
                     act(go_, f"{v} released.")
     elif sec == "Equipment":
@@ -3967,7 +4217,7 @@ def page_equipment():
 
 def equipment_sec():
     eq, br = T("equipment"), T("breweries")
-    bn, occ = dict(zip(br["id_brewery"], br["name"])), occupied()
+    bn, occ = dict(zip(br["id_brewery"], br["name"])), holding()
     c = st.columns([1.4, 1.4, 2])
     ty = pick_in(c[0], "Type", ["All", *sorted(x for x in eq["type"].unique() if x)], "eq_t")
     bb = pick_in(c[1], "Brewery", ["All", *bn], "eq_b", lambda x: bn.get(x, x))
@@ -4003,7 +4253,7 @@ def equipment_sec():
     if go_:
         if not (r.get("name") in occ):
             d["status"] = s
-        act(lambda: save_named("equipment", i, d, ("production_batches.current_vessel", "production_batches.planned_vessel")), f"{d['name']} saved.", lambda _: st.session_state.update(eq_n=n + 1))
+        act(lambda: save_named("equipment", i, d, ("production_batches.current_vessel", "production_batches.planned_vessel", "serving_tanks.vessel")), f"{d['name']} saved.", lambda _: st.session_state.update(eq_n=n + 1))
     if i:
         with st.container(horizontal=True):
             if st.button("Duplicate", icon=":material/content_copy:", key=f"eqd_{i}"):
@@ -4043,7 +4293,7 @@ def breweries_sec():
 
 # ---------- Análises ----------
 def page_analytics():
-    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "purchase_orders", "purchase_order_items", "purchases", "ingredients", "stock_movements", "sales_orders", "sales_order_items", "composite_products", "composite_product_items", "composite_inventory", "recipes", "recipe_items")
+    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "purchase_orders", "purchase_order_items", "purchases", "ingredients", "stock_movements", "sales_orders", "sales_order_items", "composite_products", "composite_product_items", "composite_inventory", "recipes", "recipe_items", "serving_tanks")
     title("Analytics")
     c = st.columns([3, 1], vertical_alignment="bottom")
     with c[0]:
@@ -4108,12 +4358,12 @@ def an_production(d0, d1):
     rows = []
     for r in b.sort_values("brew", ascending=False).to_dict("records"):
         t_ = rec.loc[r["recipe_id"]] if r["recipe_id"] in rec.index else {}
-        br, keg, loss, left, gap = mass_balance(r)
+        br, keg, sv, loss, left, gap = mass_balance(r)
         g_ = readings(r["id_batch"])["gravity"].dropna()
-        rows.append({"d": r["brew"], "b": r["label"], "og": r["og"], "og0": t_.get("og"), "fg": g_.iloc[-1] if len(g_) else None, "fg0": t_.get("fg"), "e": r["efficiency"], "e0": t_.get("efficiency"), "v": br, "k": keg, "y": keg / br * 100 if keg and r["status"].lower() == "completed" else None, "g": gap, "c": r["cost"] / br if br else None})
+        rows.append({"d": r["brew"], "b": r["label"], "og": r["og"], "og0": t_.get("og"), "fg": g_.iloc[-1] if len(g_) else None, "fg0": t_.get("fg"), "e": r["efficiency"], "e0": t_.get("efficiency"), "v": br, "k": keg, "s": sv, "y": (keg + sv) / br * 100 if keg + sv and r["status"].lower() == "completed" else None, "g": gap, "c": r["cost"] / br if br else None})
     v_ = pd.DataFrame(rows)
-    table(v_, {"d": ("Brewed", "date"), "b": ("Batch", "t"), "og": ("OG, °P", "n1"), "og0": ("Recipe OG", "n1"), "fg": ("Last °P", "n1"), "fg0": ("Recipe FG", "n1"), "e": ("Efficiency, %", "n0"), "e0": ("Recipe eff.", "n0"), "v": ("Brewed, L", "n0"), "k": ("Packaged, L", "n0"), "y": ("Yield, %", "n0"), "g": ("Unexplained, L", "n0"), "c": (f"{CUR} per L", "n2")})
-    st.caption("Yield is packaged over brewed, for finished batches. Unexplained is beer that was neither packaged, lost nor still in the tank.")
+    table(v_, {"d": ("Brewed", "date"), "b": ("Batch", "t"), "og": ("OG, °P", "n1"), "og0": ("Recipe OG", "n1"), "fg": ("Last °P", "n1"), "fg0": ("Recipe FG", "n1"), "e": ("Efficiency, %", "n0"), "e0": ("Recipe eff.", "n0"), "v": ("Brewed, L", "n0"), "k": ("Packaged, L", "n0"), "s": ("Serving, L", "n0"), "y": ("Yield, %", "n0"), "g": ("Unexplained, L", "n0"), "c": (f"{CUR} per L", "n2")})
+    st.caption("Yield is packaged plus serving over brewed, for finished batches. Unexplained is beer that was neither packaged, served, lost nor still in the tank.")
     csv_button(v_, "batches.csv", "an_bb")
 
 
@@ -4290,7 +4540,7 @@ def attention_list(limit=8):
 
 # ---------- Planejamento ----------
 def page_planning():
-    need("production_batches", "production_events", "equipment", "recipes", "recipe_items", "ingredients", "suppliers", "purchase_orders", "purchase_order_items", "purchases", "composite_products", "composite_product_items", "production_keg_runs", "calendar_events")
+    need("production_batches", "production_events", "equipment", "recipes", "recipe_items", "ingredients", "suppliers", "purchase_orders", "purchase_order_items", "purchases", "composite_products", "composite_product_items", "production_keg_runs", "calendar_events", "serving_tanks")
     title("Planning", "Which beer goes in which tank, when, and what has to be bought for it.")
     c = st.columns([3, 1], vertical_alignment="center")
     with c[0]:
@@ -4317,7 +4567,7 @@ def gantt(plan, days):
         en_ = [min(x["end"], t1) for x in ps]
         fig.add_trace(go.Bar(orientation="h", name=name, y=[x["vessel"] or f"No tank: {x['name']} (#{x['id']})" for x in ps], base=[f"{d:%Y-%m-%d}" for d in st_], x=[(e - d).days * 86400000 for d, e in zip(st_, en_)], width=0.62,
                              marker=dict(color=fill, line=dict(color=["#C0303F" if x["id"] in bad else "#FFFFFF" for x in ps], width=[3 if x["id"] in bad else 1 for x in ps])), text=[f"{x['name']}" for x in ps], textposition="inside", insidetextanchor="start", textfont_color=ink, constraintext="inside",
-                             customdata=[[x["label"], f"{x['start']:%d %b}", f"{x['due']:%d %b}", fmt(x["volume"]), "Overdue" if x["late"] else name] for x in ps], hovertemplate="%{customdata[0]}<br>%{customdata[1]} to %{customdata[2]}, %{customdata[3]} L<br>%{customdata[4]}<extra></extra>"))
+                             customdata=[[x["label"], f"{x['start']:%d %b}", f"{x['due']:%d %b}", fmt(x["volume"]), "Overdue" if x["late"] else "Serving" if x.get("serving") else name] for x in ps], hovertemplate="%{customdata[0]}<br>%{customdata[1]} to %{customdata[2]}, %{customdata[3]} L<br>%{customdata[4]}<extra></extra>"))
     fig.add_vline(x=f"{today():%Y-%m-%d}", line=dict(color="#A34A10", width=2))
     fig.update_layout(barmode="overlay", showlegend=True)
     fig.update_yaxes(type="category", categoryorder="array", categoryarray=rows[::-1], range=[-0.5, len(rows) - 0.5], ticks="outside", ticklen=8, tickcolor="rgba(0,0,0,0)")
@@ -4327,13 +4577,13 @@ def gantt(plan, days):
 
 def tank_plan():
     plan = schedule()
-    if not plan:
+    if not plan and not serving():
         st.info("No beer in the tanks and no brew planned. Use Plan a brew to start.")
         return
     c = st.columns([1, 3])
     days = pick_in(c[0], "Show", [30, 60, 90, 180], "pl_days", lambda x: f"Next {x} days", index=1)
-    gantt(plan, days)
-    for a, b in clashes(plan):
+    gantt(plan + serving_plan(), days)
+    for a, b in clashes(plan + serving_plan()):
         st.warning(f"{a['label']} and {b['label']} overlap in {a['vessel']} from {b['start']:%d %b} to {min(a['end'], b['end']):%d %b}.", icon=":material/warning:")
     planned = sorted((x for x in plan if x["planned"]), key=lambda x: x["start"])
     a, b = st.columns([1.5, 1], gap="large")
@@ -4342,7 +4592,8 @@ def tank_plan():
         ev = [(x["start"], "Brew", x["label"], x["vessel"] or "No tank", x["volume"]) for x in planned] + [(x["due"], "Tank overdue" if x["late"] else "Tank free", x["label"], x["vessel"], x["volume"]) for x in plan if x["vessel"]]
         table(pd.DataFrame(sorted(ev, key=lambda x: (x[0], x[1])), columns=["d", "k", "b", "v", "l"]), {"d": ("Date", "date"), "k": ("What", "t"), "b": ("Batch", "t"), "v": ("Tank", "t"), "l": ("Liters", "n0")})
     with b:
-        plan_form(plan)
+        if plan:
+            plan_form(plan)
 
 
 @st.fragment
@@ -4526,7 +4777,7 @@ def receive_form(i, r, it):
 
 # ---------- Rastreio ----------
 def page_trace():
-    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "purchase_orders", "purchase_order_items", "purchases", "ingredients", "composite_inventory", "composite_products", "sales_orders", "sales_order_items", "customers")
+    need("production_batches", "production_events", "production_consumptions", "production_keg_runs", "purchase_orders", "purchase_order_items", "purchases", "ingredients", "composite_inventory", "composite_products", "sales_orders", "sales_order_items", "customers", "serving_tanks")
     title("Traceability", "From a supplier's lot to the customer, and back.")
     sec = sections("tr_sec", ["From a beer batch", "From an ingredient lot"])
     {"From a beer batch": trace_batch, "From an ingredient lot": trace_lot}[sec]()
@@ -4546,6 +4797,11 @@ def show_forward(bids, key):
         if (sent["how"] == "Estimated").any():
             st.caption("Estimated: delivered before the app recorded the batch. The app assumes the oldest units left first.")
         csv_button(sent.drop(columns="batch").assign(batch=sent["batch"].map(lab)), "recall_list.csv", key, "Download contact list")
+    f = fills()
+    f = f[f["batch_id"].isin(bids)]
+    if len(f):
+        h("Served in the bar")
+        table(f.assign(batch=f["batch_id"].map(lab)), {"vessel": ("Tank", "t"), **many, "filled_date": ("From", "date"), "emptied_date": ("Until", "date"), "filled_l": ("Beer, L", "n0"), "remaining_l": ("Left, L", "n0")})
     if len(live):
         h("Where the rest is")
         table(live.assign(batch=live["batch"].map(lab)), {"product": ("Product", "t"), "warehouse": ("Warehouse", "t"), "units": ("Units", "n0"), **many})
@@ -4570,9 +4826,9 @@ def trace_batch():
             r = rec.get(lot, {})
             rows.append({"n": x["ingredient_name"], "q": q, "u": x["unit"], "lot": lot or "Not recorded", "s": r.get("supplier", ""), "d": r.get("date")})
     table(pd.DataFrame(rows), {"n": ("Ingredient", "t"), "q": ("Qty", "n2"), "u": ("Unit", "t"), "lot": ("Lot", "t"), "s": ("Supplier", "t"), "d": ("Bought", "date")}, empty="No materials recorded for this batch.")
-    br, keg, loss, left, gap = mass_balance(by[i])
+    br, keg, sv, loss, left, gap = mass_balance(by[i])
     h("Where the liters went")
-    table(pd.DataFrame([{"b": br, "k": keg, "l": loss, "t": left, "g": gap}]), {"b": ("Brewed, L", "n0"), "k": ("Packaged, L", "n0"), "l": ("Recorded loss, L", "n0"), "t": ("In the tank, L", "n0"), "g": ("Unexplained, L", "n0")})
+    table(pd.DataFrame([{"b": br, "k": keg, "s": sv, "l": loss, "t": left, "g": gap}]), {"b": ("Brewed, L", "n0"), "k": ("Packaged, L", "n0"), "s": ("Serving tanks, L", "n0"), "l": ("Recorded loss, L", "n0"), "t": ("In the tank, L", "n0"), "g": ("Unexplained, L", "n0")})
 
 
 def trace_lot():
@@ -4711,6 +4967,8 @@ def main():
     # destinos pedidos por uma ação do ciclo anterior (antes de os widgets existirem)
     if "_goto_batch" in s:
         s.update(prod_sec="Batches", batch_sel=s.pop("_goto_batch"))
+    if "_goto_fin" in s:
+        s.update(prod_sec="Finished", fin_sel=s.pop("_goto_fin"), fin_q="")
     if "_goto_new" in s:
         s.update(prod_sec="New batch", nb_recipe=s.pop("_goto_new"))
     for a, b in (("_goto_rec", "rec_sec"), ("_rec_sel", "rec_sel"), ("_goto_ord", "ord_sec"), ("_po_sup", "po_sup")):
