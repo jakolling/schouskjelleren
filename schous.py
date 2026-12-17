@@ -1363,23 +1363,42 @@ def tank_days(rid):
     return int(x[len(x) // 2]) if x else DEFAULT_DAYS
 
 
+def vessel_path(bid, first, vessel, ev):
+    """Tanques por onde o lote já passou: [(tanque, de, até)], mais o dia em que entrou no atual."""
+    e = ev[(ev["batch_id"] == bid) & ev["event_type"].isin(["Brew", "Transfer", "Tank correction"]) & ev["event_date"].notna() & (ev["to_vessel"] != "")].sort_values("event_date", kind="stable")
+    stops = []
+    for x in e.to_dict("records"):
+        d, v = max(as_date(x["event_date"]), first), tank_name(x["to_vessel"])
+        if not stops and x["event_type"] == "Transfer" and txt(x["from_vessel"]):
+            stops.append((tank_name(x["from_vessel"]), first))
+        if not stops or stops[-1][0] != v:
+            stops.append((v, d))
+    if not stops or stops[-1][0] != vessel:
+        return [], first
+    return [(v, d, stops[i + 1][1]) for i, (v, d) in enumerate(stops[:-1]) if stops[i + 1][1] > d], stops[-1][1]
+
+
 def schedule():
-    """Ocupação dos tanques: [{id, name, vessel, start, end, planned, late, volume}]."""
+    """Ocupação dos tanques: [{id, name, vessel, start, end, planned, late, volume, brewed, path}].
+
+    start é a entrada no tanque atual. brewed é o dia do brew: o ciclo da cerveja conta daí, e uma transferência não o reinicia.
+    """
     out, brew = [], brew_dates()
     ev = T("production_events")
     for r in batches().query("active").to_dict("records"):
-        done = r["id_batch"] in brew
+        done = r["id_batch"] in brew or r["current_vessel"] != ""
         v = tank_name(r["current_vessel"] if done else r["planned_vessel"])
         start = as_date(brew.get(r["id_batch"])) or as_date(r["planned_date"], today())
         end = as_date(r["planned_end"]) or start + timedelta(days=tank_days(r["recipe_id"]))
         if done:
-            m = ev[(ev["batch_id"] == r["id_batch"]) & (ev["to_vessel"] == r["current_vessel"]) & ev["event_type"].isin(["Brew", "Transfer", "Tank correction"])]["event_date"].max()
-            start = as_date(m, start)
+            brewed = start
+            path, start = vessel_path(r["id_batch"], brewed, v, ev)
         else:
             shift = max((today() - start).days, 0)  # brew atrasado só pode começar hoje
             start, end = start + timedelta(days=shift), end + timedelta(days=shift)
+            brewed, path = None, []
         out.append({"id": r["id_batch"], "name": r["recipe_name"], "label": r["label"], "recipe_id": r["recipe_id"], "vessel": v, "start": start, "end": max(end, today() + timedelta(days=1), start + timedelta(days=1)), "due": end,
-                    "planned": not done, "late": done and end < today(), "volume": r["volume"]})
+                    "planned": not done, "late": done and end < today(), "volume": r["volume"], "brewed": brewed, "path": path, "stage": r["stage_name"]})
     return out
 
 
@@ -1956,49 +1975,87 @@ EVENT_TYPES = ["Brewing", "Fermentation", "Transfer", "Packaging", "Cleaning", "
 THEME = {"primaryColor": "#17494D", "backgroundColor": "#FFFFFF", "secondaryBackgroundColor": "#EFF3F4", "textColor": INK, "borderColor": LINE, "baseRadius": "0.3rem", "showWidgetBorder": True,
          "font": "Barlow:https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&display=swap", "headingFont": "Barlow", "linkColor": "#0A6C8A", "chartCategoricalColors": SERIES}
 
+MODES = {"light": {k: THEME[k] for k in ("primaryColor", "backgroundColor", "secondaryBackgroundColor", "textColor", "borderColor", "linkColor")},
+         "dark": {"primaryColor": "#35929A", "backgroundColor": "#10191D", "secondaryBackgroundColor": "#1A262C", "textColor": "#E6EDF0", "borderColor": "#33434B", "linkColor": "#6CC3D5"}}
 CSS = """<style>
+.stApp{--ink:light-dark(#16242B,#E6EDF0);--muted:light-dark(#5B6B73,#9FB0B8);--line:light-dark(#D5DCE0,#33434B);--grid:light-dark(#E8EDEF,#26343B);--red:light-dark(#A3273A,#F08A98);--orange:light-dark(#A34A10,#F0A060);--pale:light-dark(#F6F8F9,#17232A);--soft:light-dark(#EFF3F4,#22313A);--edge:light-dark(#B9C5CA,#4A5C65);--warnbg:light-dark(#FBF1F2,#33202A);--past:light-dark(#CFDCDD,#2C4A50);--on:light-dark(#17494D,#2A8289)}
+.js-plotly-plot :is(.xtick,.ytick,.legend,.annotation,.g-xtitle,.g-ytitle) text,.js-plotly-plot text.bartext-outside{fill:var(--ink)!important}.js-plotly-plot :is(.xtick,.ytick) text{fill:var(--muted)!important}
+.js-plotly-plot .gridlayer path{stroke:var(--grid)!important}.js-plotly-plot :is(.xlines-above,.ylines-above,.zl){stroke:var(--line)!important}
+[data-testid="stSidebar"] [data-testid="stImage"] img{background:light-dark(transparent,#fff);border-radius:.3rem}
 [data-testid="stMainBlockContainer"]{padding-top:3.2rem;padding-bottom:4rem;max-width:1380px}
 h1{font-size:2rem!important;font-weight:600!important;letter-spacing:-.01em;padding-bottom:.55rem!important}
 h2{font-size:1.35rem!important;font-weight:600!important}h3{font-size:1.08rem!important;font-weight:600!important}
 [data-testid="stMetricValue"]{font-size:1.7rem;font-weight:600;font-variant-numeric:tabular-nums}
-[data-testid="stMetricLabel"] p{color:#5B6B73}
-.lede{color:#5B6B73;margin:-.75rem 0 .6rem;max-width:70ch}
-.hd{color:#5B6B73;font-size:.82rem;font-weight:500;margin-bottom:-.6rem}
+[data-testid="stMetricLabel"] p{color:var(--muted)}
+.lede{color:var(--muted);margin:-.75rem 0 .6rem;max-width:70ch}
+.hd{color:var(--muted);font-size:.82rem;font-weight:500;margin-bottom:-.6rem}
 .cellar{display:grid;grid-template-columns:repeat(auto-fill,minmax(196px,1fr));gap:1.4rem 1.2rem;margin:.4rem 0 1rem}
 .tank{display:flex;gap:.8rem;align-items:flex-end;min-width:0}
-.tank img{width:64px;height:100px;flex:none}
-.tank .tx{min-width:0;line-height:1.3;font-size:.86rem;padding-bottom:.15rem;color:#16242B}
+.tank .tk{position:relative;width:64px;height:100px;flex:none}.tank .tk>*{position:absolute;inset:0;width:100%;height:100%}
+.tk .bd{background:var(--soft)}.tk .ln{background:var(--ink)}
+.tk.co .bd{mask:url("@CB@") 0 0/100% 100%;-webkit-mask:url("@CB@") 0 0/100% 100%}.tk.co .ln{mask:url("@CL@") 0 0/100% 100%;-webkit-mask:url("@CL@") 0 0/100% 100%}
+.tk.ro .bd{mask:url("@RB@") 0 0/100% 100%;-webkit-mask:url("@RB@") 0 0/100% 100%}.tk.ro .ln{mask:url("@RL@") 0 0/100% 100%;-webkit-mask:url("@RL@") 0 0/100% 100%}
+.tank .tx{min-width:0;line-height:1.3;font-size:.86rem;padding-bottom:.15rem;color:var(--ink)}
 .tank .nm{font-weight:600;font-size:1.02rem}
 .tank .be{font-weight:500;overflow-wrap:anywhere}
-.tank .mu{color:#5B6B73;font-variant-numeric:tabular-nums}
-.tank .wa{color:#A34A10;font-weight:600}
-.att{padding:.45rem .8rem;border-left:3px solid #B9C5CA;background:#F6F8F9;border-radius:.2rem;color:#16242B;font-size:.95rem}.att.ur{border-left-color:#A3273A;background:#FBF1F2}
-.agenda{display:grid;grid-template-columns:6.2rem 1fr;gap:.35rem .8rem;font-size:.93rem;color:#16242B}
-.agenda .d{color:#5B6B73;font-variant-numeric:tabular-nums}.agenda .late{color:#A3273A;font-weight:600}
-.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid #D5DCE0;border-left:1px solid #D5DCE0;color:#16242B}
-.cal>div{border-right:1px solid #D5DCE0;border-bottom:1px solid #D5DCE0;padding:.3rem .35rem;min-width:0}
-.cal .dow{font-size:.82rem;font-weight:600;color:#5B6B73}
-.cal .day{min-height:6.4rem}.cal .off{background:#F6F8F9}
+.tank .mu{color:var(--muted);font-variant-numeric:tabular-nums}
+.tank .wa{color:var(--orange);font-weight:600}
+.att{padding:.45rem .8rem;border-left:3px solid var(--edge);background:var(--pale);border-radius:.2rem;color:var(--ink);font-size:.95rem}.att.ur{border-left-color:var(--red);background:var(--warnbg)}
+.agenda{display:grid;grid-template-columns:6.2rem 1fr;gap:.35rem .8rem;font-size:.93rem;color:var(--ink)}
+.agenda .d{color:var(--muted);font-variant-numeric:tabular-nums}.agenda .late{color:var(--red);font-weight:600}
+.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid var(--line);border-left:1px solid var(--line);color:var(--ink)}
+.cal>div{border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:.3rem .35rem;min-width:0}
+.cal .dow{font-size:.82rem;font-weight:600;color:var(--muted)}
+.cal .day{min-height:6.4rem}.cal .off{background:var(--pale)}
 .cal .n{font-size:.85rem;font-variant-numeric:tabular-nums;display:inline-block;min-width:1.5rem;text-align:center;margin-bottom:.2rem}
-.cal .now .n{background:#17494D;color:#fff;border-radius:1rem;font-weight:600}
+.cal .now .n{background:var(--on);color:#fff;border-radius:1rem;font-weight:600}
 .ev{color:#fff;font-size:.78rem;line-height:1.25;padding:.15rem .35rem;border-radius:.2rem;margin-bottom:.2rem;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
 .ev.done{opacity:.55;text-decoration:line-through}
-.key{display:flex;flex-wrap:wrap;gap:.3rem 1rem;font-size:.84rem;color:#5B6B73;margin-top:.5rem}.key i{display:inline-block;width:.7rem;height:.7rem;border-radius:.15rem;margin-right:.35rem;vertical-align:-.05rem}
+.key{display:flex;flex-wrap:wrap;gap:.3rem 1rem;font-size:.84rem;color:var(--muted);margin-top:.5rem}.key i{display:inline-block;width:.7rem;height:.7rem;border-radius:.15rem;margin-right:.35rem;vertical-align:-.05rem}
 .steps{display:flex;flex-wrap:wrap;gap:.25rem;margin:.2rem 0 .9rem;font-size:.86rem}
-.steps span{padding:.22rem .7rem;background:#EFF3F4;color:#5B6B73;border-radius:.2rem}.steps .past{background:#CFDCDD;color:#16242B}.steps .on{background:#17494D;color:#fff;font-weight:600}
-@media(max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"]{min-width:44%!important;flex:1 1 44%!important}.cal .ev{font-size:0;height:.5rem;padding:0}.cal .day{min-height:3.4rem}.cellar{grid-template-columns:1fr 1fr;gap:1rem .6rem}.tank{gap:.5rem}.tank img{width:46px;height:72px}}
+.steps span{padding:.22rem .7rem;background:var(--soft);color:var(--muted);border-radius:.2rem}.steps .past{background:var(--past);color:var(--ink)}.steps .on{background:var(--on);color:#fff;font-weight:600}
+@media(max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"]{min-width:44%!important;flex:1 1 44%!important}.cal .ev{font-size:0;height:.5rem;padding:0}.cal .day{min-height:3.4rem}.cellar{grid-template-columns:1fr 1fr;gap:1rem .6rem}.tank{gap:.5rem}.tank .tk{width:46px;height:72px}}
 </style>"""
+
+
+# O tema escuro é o do próprio Streamlit. Ele guarda a escolha por endereço, então o botão grava para todas as páginas.
+THEME_JS = """<span hidden>.</span><script>/*@N@*/(async()=>{
+const app=document.querySelector('.stApp');if(!app)return;
+const to=getComputedStyle(app).colorScheme.includes('dark')?'Light':'Dark',slugs=@SLUGS@;
+let dir=location.pathname;const last=dir.split('/').pop();if(slugs.includes(last))dir=dir.slice(0,-last.length);if(!dir.endsWith('/'))dir+='/';
+const save=()=>{for(const p of ['',...slugs])localStorage.setItem('stActiveTheme-'+dir+p+'-v2',JSON.stringify(to))};
+const hide=document.createElement('style');hide.textContent='[data-testid="stMainMenuPopover"]{opacity:0!important}';document.head.append(hide);
+const wait=async q=>{for(let i=40;i>0;i--){const e=document.querySelector(q);if(e)return e;await new Promise(r=>setTimeout(r,25))}};
+const menu=document.querySelector('[data-testid="stMainMenuButton"]');
+if(menu)menu.click();
+const item=menu&&await wait('[data-testid="stMainMenuItem-theme-'+to+'"]');
+if(item){item.click();save();await new Promise(r=>setTimeout(r,60));if(document.querySelector('[data-testid="stMainMenuPopover"]'))menu.click();setTimeout(()=>hide.remove(),400)}
+else{save();location.reload()}
+})()</script>"""
+
+
+def theme_button():
+    if st.button("Light or dark mode", key="theme_btn", icon=":material/contrast:"):
+        st.html(THEME_JS.replace("@N@", uuid.uuid4().hex).replace("@SLUGS@", json.dumps([p.url_path for p in PAGES.values() if p.url_path])), unsafe_allow_javascript=True)
 
 
 def apply_theme():
     """Tema embutido, para o app ficar certo mesmo sem .streamlit/config.toml."""
     try:
         from streamlit import config
-        if config.get_option("theme.primaryColor") is None:
-            for k, v in THEME.items():
-                config.set_option(f"theme.{k}", v)
+        want = {f"theme.{k}": v for k, v in THEME.items()} if config.get_option("theme.primaryColor") is None else {}
+        want |= {f"theme.{m}.{k}": v for m, t in MODES.items() for k, v in t.items()}
+        if config.get_option("client.toolbarMode") == "minimal":
+            want["client.toolbarMode"] = "viewer"  # "minimal" esconde a escolha de tema do menu
+        want = {k: v for k, v in want.items() if config.get_option(k) != v}
+        for k, v in want.items():
+            config.set_option(k, v)
     except Exception:
-        pass
+        log.exception("theme not applied")
+        want = {}
+    if want and not st.session_state.get("_themed"):  # só na primeira visita depois de o servidor ligar
+        st.session_state["_themed"] = True
+        st.rerun()
     st.html(CSS)
 
 
@@ -2233,14 +2290,24 @@ def beer_color(ebc):
     return next(c for lim, c in EBC_SCALE if e <= lim) if e > 0 else "#E5A02C"
 
 
+TANK_BODY = {"co": "M6 16Q32 4 58 16V64L40 92H24L6 64Z", "ro": "M6 16Q32 4 58 16V84Q32 96 6 84Z"}
+
+
+def svg_uri(inner):
+    svg = f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 100' preserveAspectRatio='none'>{inner}</svg>"
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+for _k, _b in TANK_BODY.items():  # as cores vêm do tema, claro ou escuro
+    CSS = CSS.replace(f"@{_k[0].upper()}B@", svg_uri(f"<path d='{_b}'/>")).replace(f"@{_k[0].upper()}L@", svg_uri(f"<path d='{_b}' fill='none' stroke='#000' stroke-width='1.8' stroke-linejoin='round'/><path d='M32 10V4' stroke='#000' stroke-width='2.4'/>"))
+
+
 @st.cache_data(show_spinner=False, max_entries=500)
-def tank_img(conical, pct, color):
-    body = "M6 16Q32 4 58 16V64L40 92H24L6 64Z" if conical else "M6 16Q32 4 58 16V84Q32 96 6 84Z"
+def tank_img(kind, pct, color):
+    """Só a cerveja, recortada na forma do tanque."""
     top = 96 - 86 * max(0, min(1, pct))
     fill = f"<rect x='0' y='{top:.1f}' width='64' height='100' fill='{color}'/><rect x='0' y='{top:.1f}' width='64' height='2.5' fill='#fff' opacity='.55'/>" if pct > 0 else ""
-    svg = (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 100'><defs><clipPath id='c'><path d='{body}'/></clipPath></defs><path d='{body}' fill='#EFF3F4'/><g clip-path='url(#c)'>{fill}</g>"
-           f"<path d='{body}' fill='none' stroke='#16242B' stroke-width='1.8' stroke-linejoin='round'/><path d='M32 10V4' stroke='#16242B' stroke-width='2.4'/></svg>")
-    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+    return svg_uri(f"<defs><clipPath id='c'><path d='{TANK_BODY[kind]}'/></clipPath></defs><g clip-path='url(#c)'>{fill}</g>")
 
 
 def is_tank(type_):
@@ -2305,8 +2372,9 @@ def draw_tanks(df):
             if state == "In Use":
                 state = "Empty"
             info = f"<div class='{'wa' if state in ('Cleaning', 'Maintenance', 'Out of Service') else 'mu'}'>{'Needs cleaning' if state == 'Cleaning' else esc(state)}</div>" + (f"<div class='mu'>{fmt(cap)} L</div>" if cap > 0 else "")
-        img = tank_img("ferment" in r["type"].lower() or "unitank" in r["type"].lower(), round(pct, 3), color)
-        cells.append(f"<div class='tank'><img src='{img}' alt='{esc(r['name'])}, {round(pct * 100)}% full'><div class='tx'><div class='nm'>{esc(r['name'])}</div>{info}</div></div>")
+        kind = "co" if "ferment" in r["type"].lower() or "unitank" in r["type"].lower() else "ro"
+        img = tank_img(kind, round(pct, 3), color)
+        cells.append(f"<div class='tank'><div class='tk {kind}'><span class='bd'></span><img src='{img}' alt='{esc(r['name'])}, {round(pct * 100)}% full'><span class='ln'></span></div><div class='tx'><div class='nm'>{esc(r['name'])}</div>{info}</div></div>")
     st.markdown(f"<div class='cellar'>{''.join(cells)}</div>", unsafe_allow_html=True)
 
 
@@ -3178,7 +3246,7 @@ def recipe_library():
     with b:
         e = num(r["ebc"])
         h("About")
-        st.html(f"<div style='display:flex;gap:.6rem;align-items:center;color:{INK}'><span style='width:2.6rem;height:2.6rem;border-radius:50%;background:{beer_color(e)};border:1px solid {INK}'></span><span>{fmt(e) or 'No'} EBC<br><span style='color:{MUTED}'>{esc(r['brewery_name'])}{', ' if r['brewery_name'] else ''}{fmt(r['efficiency'])} % efficiency</span></span></div>")
+        st.html(f"<div style='display:flex;gap:.6rem;align-items:center;color:var(--ink)'><span style='width:2.6rem;height:2.6rem;border-radius:50%;background:{beer_color(e)};border:1px solid var(--ink)'></span><span>{fmt(e) or 'No'} EBC<br><span style='color:var(--muted)'>{esc(r['brewery_name'])}{', ' if r['brewery_name'] else ''}{fmt(r['efficiency'])} % efficiency</span></span></div>")
         if r["description"]:
             st.text(r["description"])
     if can_write():
@@ -4673,24 +4741,31 @@ def page_planning():
 
 
 def gantt(plan, days):
-    """Um tanque por linha. Cheio: cerveja no tanque. Claro: brew planejado. Contorno vermelho: conflito."""
-    t0 = today() - timedelta(days=7)
+    """Um tanque por linha. Cheio: no tanque agora. Apagado: tanque anterior da mesma cerveja. Claro: planejado. Vermelho: conflito."""
+    live = [x["brewed"] for x in plan if x.get("brewed")]
+    t0 = max(min([today() - timedelta(days=7), *(d - timedelta(days=1) for d in live)]), today() - timedelta(days=45))  # mostra o ciclo desde o brew
     t1 = today() + timedelta(days=days)
     bad = {x["id"] for p in clashes(plan) for x in p}
     rows = [n for n in tanks()["name"] if n]
-    rows += [x["vessel"] for x in plan if x["vessel"] and x["vessel"] not in rows]
+    past = [{**x, "vessel": v, "start": d0, "end": d1, "due": d1} for x in plan for v, d0, d1 in x.get("path", [])]
+    rows += [x["vessel"] for x in [*plan, *past] if x["vessel"] and x["vessel"] not in rows]
     rows = list(dict.fromkeys(rows)) + [f"No tank: {x['name']} (#{x['id']})" for x in plan if not x["vessel"]]
     fig = go.Figure()
-    for planned, fill, ink, name in ((False, "#17494D", "#FFFFFF", "In the tank"), (True, "#C9DADB", INK, "Planned")):
-        ps = [x for x in plan if x["planned"] == planned and x["end"] > t0 and x["start"] < t1]
+
+    def words(x, name):
+        age = f"Brewed {x['brewed']:%d %b}, day {(today() - x['brewed']).days}" if x.get("brewed") else ""
+        return [x["label"], f"{x['start']:%d %b}", f"{x['due']:%d %b}", fmt(x["volume"]) + " L", "Moved on to the next tank" if name == "Earlier tank" else "Overdue" if x["late"] else "Serving" if x.get("serving") else x.get("stage") or name, age]
+    for xs, fill, ink, name in ((past, "#7FA9AE", "#16242B", "Earlier tank"), ([x for x in plan if not x["planned"]], "#2A7A82", "#FFFFFF", "In the tank now"), ([x for x in plan if x["planned"]], "#C9DADB", INK, "Planned")):
+        ps = [x for x in xs if x["end"] > t0 and x["start"] < t1]
         if not ps:
             continue
+        red = [x["id"] in bad and name != "Earlier tank" for x in ps]
         st_ = [max(x["start"], t0) for x in ps]
         en_ = [min(x["end"], t1) for x in ps]
         fig.add_trace(go.Bar(orientation="h", name=name, y=[x["vessel"] or f"No tank: {x['name']} (#{x['id']})" for x in ps], base=[f"{d:%Y-%m-%d}" for d in st_], x=[(e - d).days * 86400000 for d, e in zip(st_, en_)], width=0.62,
-                             marker=dict(color=fill, line=dict(color=["#C0303F" if x["id"] in bad else "#FFFFFF" for x in ps], width=[3 if x["id"] in bad else 1 for x in ps])), text=[f"{x['name']}" for x in ps], textposition="inside", insidetextanchor="start", textfont_color=ink, constraintext="inside",
-                             customdata=[[x["label"], f"{x['start']:%d %b}", f"{x['due']:%d %b}", fmt(x["volume"]), "Overdue" if x["late"] else "Serving" if x.get("serving") else name] for x in ps], hovertemplate="%{customdata[0]}<br>%{customdata[1]} to %{customdata[2]}, %{customdata[3]} L<br>%{customdata[4]}<extra></extra>"))
-    fig.add_vline(x=f"{today():%Y-%m-%d}", line=dict(color="#A34A10", width=2))
+                             marker=dict(color=fill, line=dict(color=["#C0303F" if r else "rgba(0,0,0,0)" for r in red], width=[3 if r else 1 for r in red])), text=[x["name"] + (f", day {(today() - x['brewed']).days}" if x.get("brewed") and name == "In the tank now" else "") for x in ps], textposition="inside", insidetextanchor="start", textfont_color=ink, constraintext="inside",
+                             customdata=[words(x, name) for x in ps], hovertemplate="%{customdata[0]}<br>%{customdata[1]} to %{customdata[2]}, %{customdata[3]}<br>%{customdata[4]}<br>%{customdata[5]}<extra></extra>"))
+    fig.add_vline(x=f"{today():%Y-%m-%d}", line=dict(color="#D9692A", width=2))
     fig.update_layout(barmode="overlay", showlegend=True)
     fig.update_yaxes(type="category", categoryorder="array", categoryarray=rows[::-1], range=[-0.5, len(rows) - 0.5], ticks="outside", ticklen=8, tickcolor="rgba(0,0,0,0)")
     fig.update_xaxes(type="date", range=[f"{t0:%Y-%m-%d}", f"{t1:%Y-%m-%d}"], tickformat="%d %b")
@@ -5555,6 +5630,7 @@ def main():
         if logo:
             st.image(logo, width=120)
         session_box()
+        theme_button()
     try:
         db()
     except Exception as e:
